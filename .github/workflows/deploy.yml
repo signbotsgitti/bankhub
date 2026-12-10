@@ -68,10 +68,10 @@ jobs:
         run: |
           B64=$(printf '%s\n' "$ENABLE_PRIVATE_KEY" | tr -d '\r' | base64 -w0)
           echo "::add-mask::$B64"
-          supabase secrets set --project-ref "$PROJECT_REF" "ENABLE_PRIVATE_KEY_B64=$B64"
+          supabase secrets set --yes --project-ref "$PROJECT_REF" "ENABLE_PRIVATE_KEY_B64=$B64"
       - name: Edge Functions
         if: steps.pruef.outputs.ok == 'true'
-        run: supabase functions deploy bankhub bankhub-callback bankhub-abruf --project-ref "$PROJECT_REF" --no-verify-jwt
+        run: supabase functions deploy bankhub bankhub-callback bankhub-abruf --yes --project-ref "$PROJECT_REF" --no-verify-jwt
 
   # App bauen und hochladen: eigener Job, damit das Paket beim Veröffentlichen sicher schon auffindbar ist
   pages-bauen:
