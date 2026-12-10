@@ -14,7 +14,8 @@ an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hib
   (HMAC mit Geheimnis aus der Datenbank) zum Erkennen doppelter Buchungen.
 - Tabellen mit Row Level Security ohne Policies. Die App nutzt nur `bh_status`, `bh_setup`, `bh_daten` (Token des Kennworts
   wie in der Portfolio-App); alle anderen `bh_*`-Funktionen sind nur für die Edge Functions (Rolle `postgres`).
-- Der Schlüssel für Enable Banking liegt nur als GitHub-Secret und als Supabase-Secret (`ENABLE_PRIVATE_KEY_B64`).
+- Der Schlüssel für Enable Banking liegt nur als Supabase-Secret (`ENABLE_PRIVATE_KEY`, über GitHub gesetzt als `ENABLE_PRIVATE_KEY_B64`)
+  und gegebenenfalls als GitHub-Secret – nie im Code.
 - Die Edge Functions laufen ohne Supabase-JWT und prüfen selbst: `bankhub` das Token des Kennworts, `bankhub-abruf` ein
   Geheimnis aus `bh_konfig` (Kopfzeile `x-bankhub-cron`), `bankhub-callback` einen einmaligen `state` (2 Stunden gültig).
 
