@@ -1,0 +1,13 @@
+{
+  "name": "bankhub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Bank-Hub: holt täglich die Umsätze der eigenen Konten über Enable Banking und legt sie verschlüsselt in Supabase ab.",
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.11"
+  }
+}

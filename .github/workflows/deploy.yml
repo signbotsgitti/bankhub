@@ -1,0 +1,89 @@
+name: Test & Einspielen
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: einspielen
+  cancel-in-progress: false
+env:
+  PROJECT_REF: onxycnqqpagczkeucfmn
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - uses: denoland/setup-deno@v2
+        with: { deno-version: v2.x }
+      - name: Edge Functions prüfen
+        run: |
+          mkdir -p /tmp/pruef && cp -r supabase/functions /tmp/pruef/ && cd /tmp/pruef
+          echo '{"nodeModulesDir":"auto"}' > deno.json
+          deno check functions/bankhub/index.ts functions/bankhub-callback/index.ts functions/bankhub-abruf/index.ts
+
+  supabase:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      ENABLE_PRIVATE_KEY: ${{ secrets.ENABLE_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zugangsdaten vorhanden?
+        id: pruef
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ] || [ -z "$ENABLE_PRIVATE_KEY" ]; then
+            echo "::warning::Secrets SUPABASE_ACCESS_TOKEN und ENABLE_PRIVATE_KEY fehlen – Supabase wird übersprungen."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          elif ! printf '%s' "$ENABLE_PRIVATE_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+            echo "::error::ENABLE_PRIVATE_KEY enthält keinen privaten Schlüssel (BEGIN PRIVATE KEY fehlt)."
+            exit 1
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Datenbank (Schema und Zeitplan)
+        if: steps.pruef.outputs.ok == 'true'
+        run: |
+          for f in supabase/2026-12-10-bankhub-schema.sql supabase/2026-12-10-bankhub-zeitplan.sql; do
+            echo "→ $f"
+            jq -Rs '{query: .}' < "$f" > /tmp/body.json
+            curl -sS --fail-with-body -o /tmp/antwort.json -X POST \
+              "https://api.supabase.com/v1/projects/$PROJECT_REF/database/query" \
+              -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -H "Content-Type: application/json" \
+              --data @/tmp/body.json || { cat /tmp/antwort.json; exit 1; }
+          done
+      - uses: supabase/setup-cli@v1
+        if: steps.pruef.outputs.ok == 'true'
+        with: { version: latest }
+      - name: Schlüssel für Enable Banking
+        if: steps.pruef.outputs.ok == 'true'
+        run: |
+          B64=$(printf '%s\n' "$ENABLE_PRIVATE_KEY" | tr -d '\r' | base64 -w0)
+          echo "::add-mask::$B64"
+          supabase secrets set --project-ref "$PROJECT_REF" "ENABLE_PRIVATE_KEY_B64=$B64"
+      - name: Edge Functions
+        if: steps.pruef.outputs.ok == 'true'
+        run: supabase functions deploy bankhub bankhub-callback bankhub-abruf --project-ref "$PROJECT_REF" --no-verify-jwt
+
+  pages:
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+        with: { enablement: true }
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: public }
+      - id: deployment
+        uses: actions/deploy-pages@v4

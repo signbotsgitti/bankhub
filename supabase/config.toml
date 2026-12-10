@@ -1,0 +1,13 @@
+# Nur für das Einspielen der Edge Functions (supabase functions deploy). Projekt: Hausputz-/Portfolio-App.
+project_id = "bankhub"
+
+# Die Functions prüfen selbst: bankhub das Token des App-Kennworts, bankhub-abruf das Geheimnis aus bh_konfig,
+# bankhub-callback den einmaligen state der Anmeldung.
+[functions.bankhub]
+verify_jwt = false
+
+[functions.bankhub-callback]
+verify_jwt = false
+
+[functions.bankhub-abruf]
+verify_jwt = false

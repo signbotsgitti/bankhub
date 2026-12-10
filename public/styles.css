@@ -1,0 +1,124 @@
+/* Bank-Hub – gleiche Farbwelt wie die Portfolio-App („Privatbank“): flaschengrün, Akzent Messing, nur dunkel.
+   Inline-Styles verbietet die Content-Security-Policy. */
+@font-face { font-family: "Newsreader"; font-weight: 400; font-style: normal; font-display: swap; src: url("./fonts/newsreader-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Newsreader"; font-weight: 500; font-style: normal; font-display: swap; src: url("./fonts/newsreader-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Instrument Sans"; font-weight: 400; font-style: normal; font-display: swap; src: url("./fonts/instrument-sans-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Instrument Sans"; font-weight: 500; font-style: normal; font-display: swap; src: url("./fonts/instrument-sans-latin-500-normal.woff2") format("woff2"); }
+@font-face { font-family: "Instrument Sans"; font-weight: 600; font-style: normal; font-display: swap; src: url("./fonts/instrument-sans-latin-600-normal.woff2") format("woff2"); }
+
+:root {
+  color-scheme: dark;
+  --serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --sans: "Instrument Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --grund: #0F2620;
+  --flaeche: #163329;
+  --flaeche-2: #1C3D32;
+  --tinte: #EFECE4;
+  --tinte-2: #A3B3A9;
+  --linie: #2B4A3F;
+  --messing: #C8A35A;
+  --messing-hell: #E6C982;
+  --auf-messing: #13261F;
+  --gut: #5CC98F;
+  --achtung: #F0A35E;
+  --schlecht: #F07167;
+  --feld: #102A22;
+  --feld-rand: #33574A;
+  --radius: 8px;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; background: var(--grund); }
+body {
+  margin: 0;
+  background: var(--grund);
+  color: var(--tinte);
+  font: 400 0.9375rem/1.45 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+.noscript { padding: 24px; }
+
+#app {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: calc(env(safe-area-inset-top) + 14px) max(16px, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 32px) max(16px, env(safe-area-inset-left));
+  min-height: 100dvh;
+}
+
+h1 { font: 500 1.75rem/1.15 var(--serif); margin: 6px 0 2px; letter-spacing: 0.01em; }
+h2 { font: 500 1.2rem/1.2 var(--serif); margin: 26px 0 10px; color: var(--messing-hell); }
+p { margin: 0 0 10px; }
+.leise { color: var(--tinte-2); font-size: 0.85rem; }
+.klein { font-size: 0.8125rem; }
+.kopf { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+
+.karte {
+  background: var(--flaeche);
+  border: 1px solid var(--linie);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  margin-bottom: 10px;
+}
+.karte-kopf { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.karte-titel { font-weight: 600; }
+.zeile { display: flex; justify-content: space-between; gap: 12px; }
+.zeile + .zeile { margin-top: 2px; }
+
+.marke { font-size: 0.75rem; font-weight: 600; padding: 2px 8px; border-radius: 999px; white-space: nowrap; border: 1px solid currentColor; }
+.marke.gut { color: var(--gut); }
+.marke.achtung { color: var(--achtung); }
+.marke.schlecht { color: var(--schlecht); }
+
+.meldung { border-radius: var(--radius); padding: 10px 14px; margin: 12px 0; border: 1px solid var(--linie); background: var(--flaeche-2); }
+.meldung.gut { border-color: var(--gut); }
+.meldung.schlecht { border-color: var(--schlecht); }
+.fehlertext { color: var(--schlecht); font-size: 0.85rem; margin-top: 6px; overflow-wrap: anywhere; }
+
+button {
+  font: 600 0.9375rem/1 var(--sans);
+  border-radius: var(--radius);
+  padding: 11px 14px;
+  cursor: pointer;
+  border: 1px solid var(--messing);
+  background: var(--messing);
+  color: var(--auf-messing);
+}
+button.zweit { background: transparent; color: var(--messing-hell); }
+button.klein { padding: 7px 10px; font-size: 0.8125rem; }
+button:disabled { opacity: 0.55; cursor: default; }
+.knoepfe { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0; }
+.knoepfe button { flex: 1 1 10rem; }
+.knopf-link { background: none; border: none; color: var(--messing-hell); padding: 4px 0; font-weight: 500; text-decoration: underline; }
+
+input[type="text"], input[type="password"], input[type="search"] {
+  width: 100%;
+  font: 400 1rem/1.3 var(--sans);
+  color: var(--tinte);
+  background: var(--feld);
+  border: 1px solid var(--feld-rand);
+  border-radius: var(--radius);
+  padding: 11px 12px;
+}
+input:focus-visible, button:focus-visible { outline: 2px solid var(--messing-hell); outline-offset: 2px; }
+.kennwort { font-family: ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: 0.08em; text-transform: uppercase; }
+
+.bankliste { list-style: none; padding: 0; margin: 8px 0 0; max-height: 50vh; overflow-y: auto; border: 1px solid var(--linie); border-radius: var(--radius); }
+.bankliste li + li { border-top: 1px solid var(--linie); }
+.bankliste button { width: 100%; text-align: left; background: transparent; border: none; color: var(--tinte); font-weight: 400; padding: 11px 12px; border-radius: 0; }
+.bankliste button.gewaehlt { background: var(--flaeche-2); color: var(--messing-hell); font-weight: 600; }
+
+.betrag { font-weight: 600; white-space: nowrap; }
+.betrag.plus { color: var(--gut); }
+.saldo { font: 500 1.25rem/1.2 var(--serif); white-space: nowrap; }
+.umsaetze { list-style: none; padding: 0; margin: 10px 0 0; border-top: 1px solid var(--linie); }
+.umsaetze li { padding: 8px 0; border-bottom: 1px solid var(--linie); }
+.umsaetze .zweck { color: var(--tinte-2); font-size: 0.8125rem; overflow-wrap: anywhere; }
+
+.thema { font-family: ui-monospace, "SF Mono", Menlo, monospace; background: var(--feld); border: 1px solid var(--feld-rand); border-radius: 6px; padding: 6px 8px; overflow-wrap: anywhere; }
+details { margin-top: 8px; }
+summary { cursor: pointer; color: var(--messing-hell); font-weight: 500; }
+.protokoll { list-style: none; padding: 0; margin: 8px 0 0; font-size: 0.8125rem; }
+.protokoll li { padding: 6px 0; border-bottom: 1px solid var(--linie); }
+.fuss { margin-top: 34px; display: flex; justify-content: space-between; align-items: center; color: var(--tinte-2); font-size: 0.8125rem; }
+.laedt { opacity: 0.6; pointer-events: none; }
