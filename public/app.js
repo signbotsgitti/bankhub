@@ -1,10 +1,13 @@
-// Bank-Hub – App: Freigaben verwalten, Konten und Umsätze ansehen. Entschlüsselt wird nur hier auf dem Gerät.
+// Bank-Hub – App: Freigaben verwalten, Konten und Umsätze ansehen, Empfänger (z. B. signbot) anlegen.
+// Entschlüsselt wird nur hier auf dem Gerät.
 // Kennwort: dasselbe wie in der Portfolio-App (lib/kennwort.js). Bankdaten: Verfahren "h1" (lib/hybrid.js).
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 import { normalizeKennwort, isKennwort, masterFromKennwort, keysFromMaster, encrypt, decrypt, toB64, fromB64, KENNWORT_LEN } from "./lib/kennwort.js";
 import { schluesselpaar, importierePrivat, entschluessler } from "./lib/hybrid.js";
+import { empfaengerVorbereiten, nachreichPakete } from "./lib/empfaenger.js";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
+const LIEFERUNG_URL = `${SUPABASE_URL}/functions/v1/bankhub-lieferung`;
 const TAGE_ANZEIGE = 120;
 const ZEIT_MS = 120000;
 const P = "bankhub:";
@@ -27,6 +30,10 @@ const S = {
   beschaeftigt: false,
   hinzufuegen: false, banken: null, suche: "", gewaehlt: null,
   offen: new Set(), alle: new Set(),
+  lies: null,              // Entschlüssler mit dem eigenen Schlüssel (für das Nachreichen an Empfänger)
+  empfForm: null,          // { name, konten: Set } beim Anlegen eines Empfängers
+  neuerZugang: null,       // { name, code, umsaetze } – der Code wird nur einmal angezeigt und nirgends gespeichert
+  loeschFrage: null,       // id des Empfängers, dessen Löschen gerade bestätigt werden soll
 };
 
 // ---------------------------------------------------------------- Hilfen
@@ -127,6 +134,7 @@ async function laden() {
   if (!status.eingerichtet) { S.phase = "einrichten"; return; }
   const privat = await importierePrivat(await decrypt(S.keys.aes, "bh-privat", status.privat_enc));
   const lies = entschluessler(privat);
+  S.lies = lies;
   const seit = iso(new Date(Date.now() - TAGE_ANZEIGE * 86400000));
   const daten = await rpc("bh_daten", { p_token: S.keys.token, p_seit: seit });
 
@@ -240,9 +248,59 @@ async function jetztAbrufen() {
   }
 }
 
+async function empfaengerAnlegen() {
+  const f = S.empfForm;
+  const name = String(document.getElementById("empf-name")?.value ?? f.name).trim();
+  f.name = name;
+  const konten = S.konten.filter((k) => f.konten.has(k.konto));
+  if (!name) { S.meldung = { art: "schlecht", text: "Bitte einen Namen für den Empfänger eingeben." }; return render(); }
+  if (!konten.length) { S.meldung = { art: "schlecht", text: "Bitte mindestens ein Konto für den Empfänger wählen." }; return render(); }
+  setBeschaeftigt(true);
+  S.meldung = { art: "", text: `Lege ${name} an …` };
+  render();
+  let id = null;
+  try {
+    const v = await empfaengerVorbereiten(name, konten);
+    ({ id } = await rpc("bh_empfaenger_anlegen", { p_token: S.keys.token, p: v.anlegen }));
+    const daten = await rpc("bh_daten", { p_token: S.keys.token, p_seit: null });
+    const pakete = await nachreichPakete(id, v.schluessel, new Set(v.anlegen.konten), daten, S.lies);
+    const gesamt = pakete.reduce((n, p) => n + p.zeilen.length, 0);
+    let fertig = 0;
+    for (const p of pakete) {
+      await rpc("bh_lieferung_nachreichen", { p_token: S.keys.token, p });
+      fertig += p.zeilen.length;
+      S.meldung = { art: "", text: `Stelle den bisherigen Verlauf bereit … ${fertig} von ${gesamt} Umsätzen` };
+      render();
+    }
+    S.neuerZugang = { name, code: v.code, umsaetze: gesamt };
+    S.empfForm = null;
+    await laden();
+    S.meldung = null;
+  } catch (err) {
+    // halb angelegte Empfänger wieder entfernen, damit ein neuer Versuch mit demselben Namen klappt
+    if (id) { try { await rpc("bh_empfaenger_loeschen", { p_token: S.keys.token, p_id: id }); } catch { /* bleibt sichtbar und lässt sich löschen */ } }
+    S.meldung = { art: "schlecht", text: `Empfänger anlegen: ${fehlertext(err)}` };
+  } finally { setBeschaeftigt(false); render(); }
+}
+
+async function empfaengerLoeschen(id) {
+  setBeschaeftigt(true);
+  try {
+    const name = S.status?.empfaenger?.find((e) => e.id === id)?.name ?? "Empfänger";
+    await rpc("bh_empfaenger_loeschen", { p_token: S.keys.token, p_id: id });
+    S.loeschFrage = null;
+    if (S.neuerZugang?.name === name) S.neuerZugang = null;
+    await laden();
+    S.meldung = { art: "gut", text: `${name} ist gelöscht. Sein Zugangscode gilt nicht mehr.` };
+  } catch (err) {
+    S.meldung = { art: "schlecht", text: fehlertext(err) };
+  } finally { setBeschaeftigt(false); render(); }
+}
+
 function abmelden(text = null) {
   LS.del("key");
-  Object.assign(S, { keys: null, status: null, konten: [], salden: new Map(), umsaetze: new Map(), phase: "gesperrt", sperrText: text, meldung: null });
+  Object.assign(S, { keys: null, status: null, konten: [], salden: new Map(), umsaetze: new Map(), phase: "gesperrt", sperrText: text, meldung: null,
+    lies: null, empfForm: null, neuerZugang: null, loeschFrage: null });
 }
 
 // ---------------------------------------------------------------- Darstellung
@@ -359,6 +417,63 @@ function htmlKonten() {
   return `<h2>Konten</h2>${karten}`;
 }
 
+function kontoText(konto) {
+  const k = S.konten.find((x) => x.konto === konto);
+  if (!k) return "Konto nicht mehr freigegeben";
+  return `${k.bank} ${k.iban ? `…${k.iban.slice(-4)}` : (k.produkt || k.name || "Konto")}`;
+}
+
+function htmlEmpfaenger() {
+  if (!S.konten.length && !(S.status?.empfaenger ?? []).length) return "";
+  const z = S.neuerZugang;
+  const zugang = z ? `
+    <div class="karte zugang">
+      <p><strong>Zugang für ${esc(z.name)}</strong></p>
+      <p class="leise">Der Zugangscode erscheint nur jetzt. Hinterlege Abholadresse und Code bei ${esc(z.name)} als Geheimnis
+        (auf dem Server, nicht im Browser-Code). Geht der Code verloren: Empfänger löschen und neu anlegen.</p>
+      <p class="leise klein">Abholadresse</p>
+      <p class="thema">${esc(LIEFERUNG_URL)}</p>
+      <div class="knoepfe"><button class="zweit klein" data-aktion="kopieren" data-text="${esc(LIEFERUNG_URL)}">Adresse kopieren</button></div>
+      <p class="leise klein">Zugangscode (Kopfzeile x-bankhub-code)</p>
+      <p class="thema" id="zugangscode">${esc(z.code)}</p>
+      <div class="knoepfe"><button class="zweit klein" data-aktion="kopieren" data-text="${esc(z.code)}">Code kopieren</button></div>
+      <p class="leise klein">${z.umsaetze} bisherige Umsätze sind bereitgestellt; neue kommen mit jedem täglichen Abruf dazu
+        und sind etwa zwei Minuten danach abholbar.</p>
+      <div class="knoepfe"><button data-aktion="zugang-fertig">Code ist hinterlegt – ausblenden</button></div>
+    </div>` : "";
+  const karten = (S.status?.empfaenger ?? []).map((e) => `
+    <div class="karte">
+      <div class="karte-kopf"><span class="karte-titel">${esc(e.name)}</span>
+        ${e.letzte_abholung ? `<span class="marke gut">holt ab</span>` : `<span class="marke achtung">noch nie abgeholt</span>`}</div>
+      <div class="leise klein">${(e.konten ?? []).map((k) => esc(kontoText(k))).join(", ")} · ${e.bereit} Umsätze bereit${e.letzte_abholung
+        ? ` · zuletzt abgeholt ${zeitpunkt(e.letzte_abholung)} (${e.abholungen}×)` : ""}</div>
+      ${S.loeschFrage === e.id ? `
+        <p class="fehlertext">${esc(e.name)} wirklich löschen? Der Zugangscode gilt danach nicht mehr, die bereitgestellten Kopien werden entfernt.</p>
+        <div class="knoepfe"><button class="klein" data-aktion="loeschen-ja" data-id="${e.id}">Ja, löschen</button>
+          <button class="zweit klein" data-aktion="loeschen-nein">Abbrechen</button></div>`
+      : `<div class="knoepfe"><button class="zweit klein" data-aktion="empfaenger-loeschen" data-id="${e.id}">Löschen</button></div>`}
+    </div>`).join("");
+  const f = S.empfForm;
+  const formular = f ? `
+    <div class="karte">
+      <label for="empf-name" class="leise">Name des Empfängers</label>
+      <input id="empf-name" type="text" maxlength="40" autocomplete="off" spellcheck="false" value="${esc(f.name)}">
+      <p class="leise abstand">Welche Konten darf ${esc(f.name || "der Empfänger")} abholen?</p>
+      <ul class="auswahl">${S.konten.map((k) => `
+        <li><label><input type="checkbox" data-konto="${esc(k.konto)}"${f.konten.has(k.konto) ? " checked" : ""}>
+          <span>${esc(k.produkt || k.name || "Konto")}<br><span class="leise klein">${esc(k.bank)} · ${k.iban ? `…${esc(k.iban.slice(-4))}` : "ohne IBAN"}</span></span></label></li>`).join("")}
+      </ul>
+      <p class="leise klein">Dabei werden auch die bisherigen Umsätze dieser Konten bereitgestellt (verschlüsselt für den Empfänger).</p>
+      <div class="knoepfe"><button data-aktion="empfaenger-anlegen">Anlegen und Verlauf bereitstellen</button></div>
+    </div>` : "";
+  return `
+    <h2>Empfänger</h2>
+    <p class="leise">Andere Apps wie signbot holen hier die Umsätze ab – nur die Konten, die du ihnen zuordnest, mit eigenem Zugangscode.</p>
+    ${zugang}${karten}
+    <div class="knoepfe"><button class="${f ? "zweit" : ""}" data-aktion="empfaenger-neu"${S.konten.length ? "" : " disabled"}>${f ? "Abbrechen" : "Empfänger anlegen"}</button></div>
+    ${formular}`;
+}
+
 function htmlNebenbei() {
   const thema = S.status?.ntfy_thema ?? "";
   const prot = S.status?.protokoll ?? [];
@@ -387,10 +502,10 @@ function render() {
     const anzahl = S.status?.freigaben?.length ?? 0;
     app.innerHTML = `
       <div class="kopf"><h1>Bank-Hub</h1><span class="leise klein">${anzahl} Freigabe(n)</span></div>
-      ${htmlMeldung()}${htmlFreigaben()}${htmlKonten()}${htmlNebenbei()}`;
+      ${htmlMeldung()}${htmlFreigaben()}${htmlKonten()}${htmlEmpfaenger()}${htmlNebenbei()}`;
   }
-  if (fokus === "suche") {
-    const f = document.getElementById("suche");
+  if (fokus === "suche" || fokus === "empf-name") {
+    const f = document.getElementById(fokus);
     if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
   }
   if (S.phase === "gesperrt") document.getElementById("kennwort")?.focus();
@@ -421,9 +536,27 @@ app.addEventListener("click", async (ev) => {
     return;
   }
   if (a === "abmelden") { abmelden(); return render(); }
+  if (a === "empfaenger-neu") {
+    S.empfForm = S.empfForm ? null : { name: (S.status?.empfaenger ?? []).some((e) => e.name === "signbot") ? "" : "signbot", konten: new Set() };
+    render();
+    if (S.empfForm) document.getElementById("empf-name")?.focus();
+    return;
+  }
+  if (a === "empfaenger-anlegen") return empfaengerAnlegen();
+  if (a === "zugang-fertig") { S.neuerZugang = null; return render(); }
+  if (a === "empfaenger-loeschen") { S.loeschFrage = Number(el.dataset.id); return render(); }
+  if (a === "loeschen-nein") { S.loeschFrage = null; return render(); }
+  if (a === "loeschen-ja") return empfaengerLoeschen(Number(el.dataset.id));
+});
+app.addEventListener("change", (ev) => {
+  const k = ev.target.dataset?.konto;
+  if (k && S.empfForm && ev.target.type === "checkbox") {
+    if (ev.target.checked) S.empfForm.konten.add(k); else S.empfForm.konten.delete(k);
+  }
 });
 app.addEventListener("input", (ev) => {
   if (ev.target.id === "suche") { S.suche = ev.target.value; S.gewaehlt = null; render(); }
+  if (ev.target.id === "empf-name" && S.empfForm) S.empfForm.name = ev.target.value;
 });
 app.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && ev.target.id === "kennwort") entsperren();

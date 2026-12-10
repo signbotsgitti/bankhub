@@ -1,8 +1,13 @@
 # Bank-Hub
 
 Holt jeden Morgen die Kontostände und Umsätze der eigenen Konten über **Enable Banking** (PSD2, nur lesend) und legt sie
-**verschlüsselt** in Supabase ab. Die Apps (Portfolio, später signbot und weitere) lesen nur noch hier, statt sich einzeln
+**verschlüsselt** in Supabase ab. Die Apps (Tragweite, signbot und weitere) lesen nur noch hier, statt sich einzeln
 an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hibiscus.
+
+- **Tragweite** (gleiche Datenbank, gleiches Kennwort) liest direkt über `bh_daten`.
+- **Empfänger** wie signbot (eigene Datenbank, ohne Kennwort) holen die Umsätze der ihnen zugeordneten Konten über die
+  Abholstelle `bankhub-lieferung` mit eigenem Zugangscode ab – siehe
+  [Schnittstellenbeschreibung](docs/2026-12-10-Schnittstelle-bankhub-lieferung.md).
 
 ## Sicherheit
 
@@ -17,7 +22,12 @@ an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hib
 - Der Schlüssel für Enable Banking liegt nur als Supabase-Secret (`ENABLE_PRIVATE_KEY`, über GitHub gesetzt als `ENABLE_PRIVATE_KEY_B64`)
   und gegebenenfalls als GitHub-Secret – nie im Code.
 - Die Edge Functions laufen ohne Supabase-JWT und prüfen selbst: `bankhub` das Token des Kennworts, `bankhub-abruf` ein
-  Geheimnis aus `bh_konfig` (Kopfzeile `x-bankhub-cron`), `bankhub-callback` einen einmaligen `state` (2 Stunden gültig).
+  Geheimnis aus `bh_konfig` (Kopfzeile `x-bankhub-cron`), `bankhub-callback` einen einmaligen `state` (2 Stunden gültig),
+  `bankhub-lieferung` den Zugangscode eines Empfängers (Kopfzeile `x-bankhub-code`).
+- **Empfänger** bekommen ein eigenes Schlüsselpaar, das die App erzeugt. Beim Abruf legt der Hub für jeden Empfänger eine
+  zweite Kopie der Umsätze seiner Konten an, verschlüsselt mit dessen öffentlichem Schlüssel. Der private Schlüssel liegt nur
+  mit dem Zugangscode verschlüsselt in der Datenbank (Verfahren `c1`, HKDF), vom Code kennt die Datenbank nur den Hash.
+  Lesbar werden die Kopien also nur bei einer Abholung mit dem richtigen Code. Den Code zeigt die App genau einmal an.
 
 ## Aufbau
 
@@ -27,9 +37,11 @@ an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hib
 | Zeitplan | `supabase/2026-12-10-bankhub-zeitplan.sql` | täglicher Aufruf 04:23 UTC über pg_cron und pg_net |
 | Edge Function `bankhub` | `supabase/functions/bankhub` | App: Bankliste, Freigabe starten, bestehende Sitzung übernehmen, jetzt abrufen |
 | Edge Function `bankhub-callback` | `supabase/functions/bankhub-callback` | Rücksprung der Bank: Sitzung anlegen, Konten speichern, erster Abruf im Hintergrund |
-| Edge Function `bankhub-abruf` | `supabase/functions/bankhub-abruf` | täglicher Abruf aller Freigaben, Erinnerungen per ntfy |
-| Logik | `supabase/functions/_shared/kern.js` | alles Fachliche, in Node getestet |
-| App | `public/` | GitHub Pages: entsperren, einrichten, Banken freigeben, Konten und Umsätze ansehen |
+| Edge Function `bankhub-abruf` | `supabase/functions/bankhub-abruf` | täglicher Abruf aller Freigaben, Kopien für Empfänger, Erinnerungen per ntfy |
+| Edge Function `bankhub-lieferung` | `supabase/functions/bankhub-lieferung` | Abholstelle für Empfänger (Zugangscode), lesbares JSON |
+| Logik | `supabase/functions/_shared/kern.js`, `lieferung.js` | alles Fachliche, in Node getestet |
+| App | `public/` | GitHub Pages: entsperren, einrichten, Banken freigeben, Konten und Umsätze ansehen, Empfänger anlegen |
+| Empfänger in der App | `public/lib/empfaenger.js` | Code und Schlüsselpaar erzeugen, bisherigen Verlauf umschlüsseln |
 
 Abruf: Erstabruf nach einer Freigabe so weit zurück, wie die Bank erlaubt (ab 1. Januar, sonst 89 Tage). Danach täglich ab
 dem letzten Abruf minus 7 Tage. Nur gebuchte Umsätze. Dubletten erkennt der Hub über den Fingerabdruck aus Datum, Betrag,
@@ -58,6 +70,8 @@ In Enable Banking muss bei der Anwendung die Rücksprung-Adresse
 3. „Bank hinzufügen“ je Bank: suchen, Kontoart wählen, bei der Bank anmelden. Vorher müssen die Konten im
    Kontrollzentrum von Enable Banking über „Link accounts“ verknüpft sein (eingeschränkter, kostenloser Modus).
 4. In der App „ntfy“ das angezeigte Thema abonnieren.
+5. Für eine andere App (z. B. signbot): „Empfänger anlegen“, Konten wählen, Abholadresse und Zugangscode bei der App als
+   Geheimnis hinterlegen. Der bisherige Verlauf wird dabei mit bereitgestellt.
 
 ## Grenzen
 

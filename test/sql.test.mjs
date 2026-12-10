@@ -132,3 +132,79 @@ test("Anfragen gelten einmal und höchstens zwei Stunden; Protokoll aktualisiert
   const n = (await db.query("select count(*)::int n from public.bh_protokoll")).rows[0].n;
   assert.equal(n, 2);
 });
+
+test("Empfänger: Anlegen prüft Eingaben, Status ohne Geheimnisse, Nachreichen nur für zugeordnete Konten", async () => {
+  const { db, token, s } = await eingerichtet();
+  await s.call("bh_freigabe_speichern", { session_id: "s1", bank: "Commerzbank", psu_type: "business", konten: [{ uid: "u1", konto: "k1" }, { uid: "u2", konto: "k2" }] });
+  const gut = { name: "signbot", code_hash: H("c"), oeffentlich: "QUJD", privat_enc: "c1.WFla", konten: ["k1"], konten_enc: blob };
+  const lege = (p, t = token) => rpcAnon(db, "bh_empfaenger_anlegen", { p_token: t, p });
+  await assert.rejects(lege(gut, H("f")), (e) => e.code === "PT401");
+  for (const [feld, wert] of [["name", ""], ["name", "x".repeat(41)], ["name", "sign<bot>"], ["code_hash", "abc"], ["oeffentlich", "nicht base64!"],
+    ["privat_enc", "v1.WFla"], ["privat_enc", "klartext"], ["konten_enc", "{}"], ["konten", []], ["konten", ["k9"]], ["konten", [1]], ["konten", "k1"]]) {
+    await assert.rejects(lege({ ...gut, [feld]: wert }), (e) => e.code === "PT400", `${feld}=${JSON.stringify(wert)} muss abgelehnt werden`);
+  }
+  const { id } = await lege(gut);
+  assert.ok(id > 0);
+  await assert.rejects(lege({ ...gut, code_hash: H("d") }), (e) => e.code === "PT409", "Name doppelt");
+  await assert.rejects(lege({ ...gut, name: "andere" }), /duplicate|unique/i, "Code-Hash doppelt");
+
+  const st = await rpcAnon(db, "bh_status", { p_token: token });
+  assert.deepEqual(st.empfaenger.map((e) => [e.name, e.konten, e.bereit, e.abholungen]), [["signbot", ["k1"], 0, 0]]);
+  assert.ok(!JSON.stringify(st.empfaenger).includes(H("c")) && !JSON.stringify(st.empfaenger).includes("c1."), "kein Hash, kein Schlüssel an die App");
+
+  const z = (a, nr, datum, konto = "k1") => ({ konto, abdruck: H(a), nr, datum, daten: blob });
+  const reiche = (p) => rpcAnon(db, "bh_lieferung_nachreichen", { p_token: token, p: { empfaenger: id, ...p } });
+  await assert.rejects(reiche({ zeilen: [z("a", 1, "2026-12-01", "k2")] }), /nicht zugeordnetes Konto/);
+  await assert.rejects(reiche({ zeilen: [{ ...z("a", 1, "2026-12-01"), daten: "{}" }] }), /unverschlüsselt/);
+  await assert.rejects(reiche({ salden: [{ konto: "k2", daten: blob }] }), /nicht zugeordnetes Konto/);
+  await assert.rejects(rpcAnon(db, "bh_lieferung_nachreichen", { p_token: token, p: { empfaenger: 999 } }), /unbekannt/);
+  assert.equal((await reiche({ zeilen: [z("b", 1, "2026-12-02"), z("a", 1, "2026-12-01")], salden: [{ konto: "k1", daten: "h1.ALT" }] })).neu, 2);
+  assert.equal((await reiche({ zeilen: [z("a", 1, "2026-12-01")], salden: [{ konto: "k1", daten: "h1.NOCHMAL" }] })).neu, 0, "doppelte bleiben weg");
+  let saldo = (await db.query("select daten from public.bh_lieferung_salden")).rows[0].daten;
+  assert.equal(saldo, "h1.ALT", "Nachreichen überschreibt keinen Saldo");
+  const reihenfolge = (await db.query("select datum::text from public.bh_lieferungen order by lfd")).rows.map((r) => r.datum);
+  assert.deepEqual(reihenfolge, ["2026-12-01", "2026-12-02"], "älteste zuerst");
+
+  // Abruf der Edge Function: neue Kopien, Saldo wird ersetzt; gelöschter Empfänger stört nicht
+  assert.equal((await s.call("bh_lieferung_speichern", { empfaenger: id, zeilen: [z("c", 1, "2026-12-03")], salden: [{ konto: "k1", daten: "h1.NEU" }] })).neu, 1);
+  saldo = (await db.query("select daten from public.bh_lieferung_salden")).rows[0].daten;
+  assert.equal(saldo, "h1.NEU");
+  assert.equal((await s.call("bh_lieferung_speichern", { empfaenger: 999, zeilen: [z("d", 1, "2026-12-03")] })).neu, 0);
+
+  // Abholung: nur mit dem richtigen Hash, frische Kopien erst nach zwei Minuten, Marke und Grenze
+  assert.equal(await s.call("bh_abholung", { code_hash: H("e") }), null);
+  let a = await s.call("bh_abholung", { code_hash: H("c") });
+  assert.equal(a.umsaetze.length, 0, "frische Kopien noch nicht");
+  assert.equal(a.name, "signbot");
+  assert.equal(a.privat_enc, "c1.WFla");
+  await db.exec("update public.bh_lieferungen set bereit_am = now() - interval '3 minutes'");
+  a = await s.call("bh_abholung", { code_hash: H("c"), max: 2 });
+  assert.equal(a.umsaetze.length, 2);
+  assert.equal(a.mehr, true);
+  const marke = a.umsaetze[1].lfd;
+  a = await s.call("bh_abholung", { code_hash: H("c"), nach: marke, max: 2 });
+  assert.deepEqual(a.umsaetze.map((u) => u.datum), ["2026-12-03"]);
+  assert.equal(a.mehr, false);
+  assert.equal(a.salden.length, 1);
+  const e = (await rpcAnon(db, "bh_status", { p_token: token })).empfaenger[0];
+  assert.equal(e.abholungen, 3);
+  assert.ok(e.letzte_abholung);
+  assert.equal(e.bereit, 3);
+
+  // anon kommt an nichts davon direkt heran
+  await assert.rejects(rpcAnon(db, "bh_abholung", { p: { code_hash: H("c") } }), /permission denied/);
+  await assert.rejects(rpcAnon(db, "bh_lieferung_speichern", { p: {} }), /permission denied/);
+  await db.exec("set role anon");
+  await assert.rejects(db.query("select * from public.bh_lieferungen"), /permission denied/);
+  await assert.rejects(db.query("select * from public.bh_empfaenger"), /permission denied/);
+  await db.exec("reset role");
+
+  // Löschen nimmt alles mit; Konfiguration für die Edge Function kennt ihn danach nicht mehr
+  assert.equal((await s.call("bh_konfig_lesen")).empfaenger.length, 1);
+  await assert.rejects(rpcAnon(db, "bh_empfaenger_loeschen", { p_token: H("f"), p_id: id }), (e) => e.code === "PT401");
+  assert.deepEqual(await rpcAnon(db, "bh_empfaenger_loeschen", { p_token: token, p_id: id }), { ok: true });
+  assert.equal((await db.query("select count(*)::int n from public.bh_lieferungen")).rows[0].n, 0);
+  assert.equal((await db.query("select count(*)::int n from public.bh_lieferung_salden")).rows[0].n, 0);
+  assert.equal(await s.call("bh_abholung", { code_hash: H("c") }), null);
+  assert.deepEqual((await s.call("bh_konfig_lesen")).empfaenger, []);
+});

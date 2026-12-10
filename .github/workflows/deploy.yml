@@ -27,7 +27,7 @@ jobs:
         run: |
           mkdir -p /tmp/pruef && cp -r supabase/functions /tmp/pruef/ && cd /tmp/pruef
           echo '{"nodeModulesDir":"auto"}' > deno.json
-          deno check functions/bankhub/index.ts functions/bankhub-callback/index.ts functions/bankhub-abruf/index.ts
+          deno check functions/bankhub/index.ts functions/bankhub-callback/index.ts functions/bankhub-abruf/index.ts functions/bankhub-lieferung/index.ts
 
   supabase:
     needs: test
@@ -71,7 +71,7 @@ jobs:
           supabase secrets set --yes --project-ref "$PROJECT_REF" "ENABLE_PRIVATE_KEY_B64=$B64"
       - name: Edge Functions
         if: steps.pruef.outputs.ok == 'true'
-        run: supabase functions deploy bankhub bankhub-callback bankhub-abruf --yes --project-ref "$PROJECT_REF" --no-verify-jwt
+        run: supabase functions deploy bankhub bankhub-callback bankhub-abruf bankhub-lieferung --yes --project-ref "$PROJECT_REF" --no-verify-jwt
 
   # App bauen und hochladen: eigener Job, damit das Paket beim Veröffentlichen sicher schon auffindbar ist
   pages-bauen:

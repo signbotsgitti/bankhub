@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { freshDb, pgliteDb, rpcAnon, testSchluessel, enableSchluessel, fakeEnable, tx } from "./_hilfen.mjs";
 import { encrypt, decrypt } from "../public/lib/kennwort.js";
-import { schluesselpaar, importierePrivat, entschluessler } from "../public/lib/hybrid.js";
+import { schluesselpaar, importierePrivat, entschluessler, neuerCode } from "../public/lib/hybrid.js";
+import { empfaengerVorbereiten, nachreichPakete } from "../public/lib/empfaenger.js";
+import { lieferungHandler, betragMitVorzeichen } from "../supabase/functions/_shared/lieferung.js";
 import {
   APP_ID, CALLBACK_URL, PAGES_URL, fingerabdruck, normal, nummerieren, abdruckSchluessel, gueltigBis, kontenAus,
   bankhubHandler, callbackHandler, abrufHandler,
@@ -100,7 +102,11 @@ async function aufbau() {
     const r = await abrufHandler(deps)(new Request("https://x/functions/v1/bankhub-abruf", { method: "POST", headers: { "x-bankhub-cron": geheim }, body: "{}" }));
     return { status: r.status, body: await r.json() };
   };
-  return { db, s, token, deps, fake, ntfy, rufe, lesen, freigeben, cron, consorsGiro, kaffee, aes };
+  const lieschen = async () => {
+    const st = await rpcAnon(db, "bh_status", { p_token: token });
+    return entschluessler(await importierePrivat(await decrypt(aes, "bh-privat", st.privat_enc)));
+  };
+  return { db, s, token, deps, fake, ntfy, rufe, lesen, lieschen, freigeben, cron, consorsGiro, kaffee, aes };
 }
 
 test("Freigabe über die App: Start, Rücksprung, erster Abruf verschlüsselt", async () => {
@@ -250,4 +256,140 @@ test("Schlüssel aus dem Dashboard: Zeilenumbrüche dürfen fehlen", async () =>
     assert.match(kopf, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
   }
   assert.throws(() => enableClient({ pem: "" }), /ENABLE_PRIVATE_KEY/);
+});
+
+// ---------------------------------------------------------------- Empfänger (signbot)
+
+test("Empfänger: anlegen wie die App, Verlauf nachreichen, Kopie beim Abruf, Abholung mit Code, Löschen", async () => {
+  const t = await aufbau();
+  await t.freigeben("Consorsbank");
+  await t.freigeben("Commerzbank", "business");
+  const l = await t.lesen();
+  const cb = l.konten.filter((k) => k.konto === "hash-cb").map((k) => ({ ...k, bank: "Commerzbank" }));
+  assert.equal(cb.length, 1);
+
+  // App: Empfänger anlegen und Verlauf nachreichen
+  const v = await empfaengerVorbereiten(" signbot ", cb);
+  assert.equal(v.anlegen.name, "signbot");
+  const { id } = await rpcAnon(t.db, "bh_empfaenger_anlegen", { p_token: t.token, p: v.anlegen });
+  const daten = await rpcAnon(t.db, "bh_daten", { p_token: t.token });
+  const pakete = await nachreichPakete(id, v.schluessel, new Set(["hash-cb"]), daten, await t.lieschen(), 1);
+  assert.equal(pakete.length, 2, "zwei Umsätze, Paketgröße 1");
+  assert.equal(pakete[0].salden.length, 0, "Commerzbank-Saldo war fehlgeschlagen");
+  let neu = 0;
+  for (const p of pakete) neu += (await rpcAnon(t.db, "bh_lieferung_nachreichen", { p_token: t.token, p })).neu;
+  assert.equal(neu, 2);
+
+  const abholen = async ({ code = v.code, nach, max, methode = "GET", rumpf } = {}) => {
+    const u = new URL("https://x/functions/v1/bankhub-lieferung");
+    if (nach !== undefined) u.searchParams.set("nach", String(nach));
+    if (max !== undefined) u.searchParams.set("max", String(max));
+    const headers = code === null ? {} : { "x-bankhub-code": code };
+    const r = await lieferungHandler({ db: t.s })(new Request(u, { method: methode, headers, body: rumpf }));
+    assert.equal(r.headers.get("access-control-allow-origin"), null, "keine Freigabe für Browser");
+    return { status: r.status, body: await r.json() };
+  };
+  const altern = () => t.db.exec("update public.bh_lieferungen set bereit_am = now() - interval '3 minutes'");
+
+  // Zugang
+  assert.equal((await abholen({ code: null })).status, 401);
+  assert.equal((await abholen({ code: "falsch" })).status, 401);
+  assert.equal((await abholen({ code: neuerCode() })).status, 401, "unbekannter Code");
+  assert.equal((await abholen({ nach: "abc" })).status, 400);
+  assert.equal((await abholen({ max: 0 })).status, 400);
+  assert.equal((await abholen({ methode: "PUT" })).status, 405);
+
+  let a = await abholen();
+  assert.equal(a.status, 200, JSON.stringify(a.body));
+  assert.equal(a.body.umsaetze.length, 0, "frisch bereitgestellt: erst nach zwei Minuten");
+  assert.equal(a.body.weiter, 0);
+  assert.deepEqual(a.body.konten.map((k) => [k.konto_id, k.iban, k.bank, k.saldo]), [["hash-cb", "DE89370400440532013000", "Commerzbank", null]]);
+  await altern();
+  a = await abholen();
+  assert.equal(a.body.schnittstelle, "bankhub-lieferung/1");
+  assert.equal(a.body.empfaenger, "signbot");
+  assert.equal(a.body.umsaetze.length, 2);
+  const [u1, u2] = a.body.umsaetze;
+  assert.equal(u1.betrag, "-3.20");
+  assert.equal(u1.richtung, "ausgang");
+  assert.equal(u1.waehrung, "EUR");
+  assert.equal(u1.buchungstag, "2026-12-09");
+  assert.equal(u1.verwendungszweck, "Kartenzahlung Café");
+  assert.equal(u1.gegenpartei.name, "Gegenpartei GmbH");
+  assert.equal(u1.iban, "DE89370400440532013000");
+  assert.match(u1.id, /^[0-9a-f]{64}-1$/);
+  assert.match(u2.id, /^[0-9a-f]{64}-2$/, "zwei gleiche Kaffees, laufende Nummer");
+  assert.equal(u1.id.slice(0, 64), u2.id.slice(0, 64));
+  assert.ok(u1.lfd < u2.lfd);
+  assert.equal(a.body.weiter, u2.lfd);
+  assert.equal(a.body.mehr, false);
+  assert.equal(u1.roh.remittance_information[0], "Kartenzahlung Café");
+
+  // Täglicher Abruf: nur das zugeordnete Konto, Saldo kommt mit, keine Dubletten
+  t.kaffee.push(tx("2026-12-10", "12.00", "Gutschrift Rechnung 2026-117", { ind: "CRDT", name: "Hausverwaltung Muster", iban: "DE02120300000000202051" }));
+  t.consorsGiro.push(tx("2026-12-10", "99.00", "Privat"));
+  const banken = t.fake.log.length;
+  let r = await t.cron();
+  assert.equal(r.status, 200);
+  assert.ok(t.fake.log.length > banken);
+  r = await t.cron();
+  assert.ok(r.body.ergebnisse.every((e) => e.fehler.every((f) => !f.startsWith("Lieferung"))), JSON.stringify(r.body));
+  const konten = (await t.db.query("select distinct konto from public.bh_lieferungen")).rows.map((x) => x.konto);
+  assert.deepEqual(konten, ["hash-cb"], "Consors-Umsätze gehen nicht an signbot");
+  assert.equal((await t.db.query("select count(*)::int n from public.bh_lieferungen")).rows[0].n, 3, "neue Freigabe/Abruf erzeugt keine Dubletten");
+  await altern();
+  a = await abholen({ nach: a.body.weiter });
+  assert.equal(a.body.umsaetze.length, 1);
+  assert.equal(a.body.umsaetze[0].betrag, "12.00");
+  assert.equal(a.body.umsaetze[0].richtung, "eingang");
+  assert.deepEqual(a.body.umsaetze[0].gegenpartei, { name: "Hausverwaltung Muster", iban: "DE02120300000000202051" });
+
+  // Grenze und Weiterblättern, POST mit Rumpf
+  a = await abholen({ max: 2 });
+  assert.equal(a.body.umsaetze.length, 2);
+  assert.equal(a.body.mehr, true);
+  const b = await abholen({ methode: "POST", rumpf: JSON.stringify({ nach: a.body.weiter, max: 2 }) });
+  assert.equal(b.body.umsaetze.length, 1);
+  assert.equal(b.body.mehr, false);
+
+  // Zweiter Empfänger für das Consors-Girokonto: Saldo kommt beim Abruf mit, Empfänger sehen nur ihre Konten
+  const giro = l.konten.filter((k) => k.konto === "hash-giro").map((k) => ({ ...k, bank: "Consorsbank" }));
+  const v2 = await empfaengerVorbereiten("Zweiter", giro);
+  await rpcAnon(t.db, "bh_empfaenger_anlegen", { p_token: t.token, p: v2.anlegen });
+  await t.cron();
+  await altern();
+  const z = await abholen({ code: v2.code });
+  assert.deepEqual(z.body.konten.map((k) => [k.konto_id, k.iban, k.saldo?.betrag, k.saldo?.art]), [["hash-giro", "DE11500105170000001234", "100.00", "CLBD"]]);
+  assert.ok(z.body.umsaetze.length >= 1 && z.body.umsaetze.every((u) => u.konto_id === "hash-giro"));
+  assert.ok((await abholen()).body.umsaetze.every((u) => u.konto_id === "hash-cb"), "signbot sieht weiter nur sein Konto");
+
+  // Erneute Freigabe derselben Konten: ersetzt die alte, liefert keine Dubletten
+  await t.freigeben("Commerzbank", "business");
+  assert.equal((await t.db.query("select count(*)::int n from public.bh_lieferungen where empfaenger = $1", [id])).rows[0].n, 3);
+
+  // Klartext nirgends
+  const roh = JSON.stringify((await t.db.query("select * from public.bh_lieferungen")).rows) + JSON.stringify((await t.db.query("select * from public.bh_empfaenger")).rows);
+  for (const klar of ["Café", "Hausverwaltung", "DE89370400440532013000", "3.20", v.code]) assert.ok(!roh.includes(klar), `${klar} steht im Klartext`);
+
+  // Status für die App
+  const st = await rpcAnon(t.db, "bh_status", { p_token: t.token });
+  const sb = st.empfaenger.find((e) => e.name === "signbot");
+  assert.equal(sb.bereit, 3);
+  assert.ok(sb.abholungen >= 5);
+  assert.equal(st.empfaenger.length, 2);
+
+  // Löschen: Code gilt nicht mehr, Abruf läuft ohne Fehler weiter
+  await rpcAnon(t.db, "bh_empfaenger_loeschen", { p_token: t.token, p_id: id });
+  assert.equal((await abholen()).status, 401);
+  r = await t.cron();
+  assert.ok(r.body.ergebnisse.every((e) => e.fehler.every((f) => !f.startsWith("Lieferung"))));
+  assert.equal((await t.db.query("select count(*)::int n from public.bh_lieferungen where empfaenger = $1", [id])).rows[0].n, 0);
+  assert.equal((await abholen({ code: v2.code })).status, 200, "der andere Empfänger bleibt");
+});
+
+test("Betrag mit Vorzeichen", () => {
+  assert.equal(betragMitVorzeichen({ transaction_amount: { amount: "3.20" }, credit_debit_indicator: "DBIT" }), "-3.20");
+  assert.equal(betragMitVorzeichen({ transaction_amount: { amount: "-3.20" }, credit_debit_indicator: "DBIT" }), "-3.20");
+  assert.equal(betragMitVorzeichen({ transaction_amount: { amount: "12" }, credit_debit_indicator: "CRDT" }), "12");
+  assert.equal(betragMitVorzeichen({ transaction_amount: {} }), null);
 });

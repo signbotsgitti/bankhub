@@ -39,3 +39,24 @@ test("falscher Kontext, veränderte Daten oder anderer Schlüssel werden abgeleh
   await assert.rejects(e1("bh-saldo", "v1.abc"));
   await assert.rejects(e1("bh-saldo", "h1.AAA="));
 });
+
+test("Zugangscode: Format, Hash, Verschlüsselung nur mit dem richtigen Code", async () => {
+  const { neuerCode, istCode, codeHash, mitCodeVerschluesseln, mitCodeEntschluesseln } = await import("../public/lib/hybrid.js");
+  const a = neuerCode();
+  const b = neuerCode();
+  assert.match(a, /^bhl_[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(a, b);
+  assert.ok(istCode(a));
+  assert.ok(!istCode("bhl_kurz") && !istCode(a + "x") && !istCode(a.replace("bhl_", "xyz_")) && !istCode(undefined));
+  assert.match(await codeHash(a), /^[0-9a-f]{64}$/);
+  assert.equal(await codeHash(a), await codeHash(a));
+  assert.notEqual(await codeHash(a), await codeHash(b));
+  const blob = await mitCodeVerschluesseln(a, "privater Schlüssel");
+  assert.match(blob, /^c1\.[A-Za-z0-9+/]+=*$/);
+  assert.equal(await mitCodeEntschluesseln(a, blob), "privater Schlüssel");
+  await assert.rejects(mitCodeEntschluesseln(b, blob), "anderer Code");
+  await assert.rejects(mitCodeEntschluesseln(a, "h1." + blob.slice(3)), /Datenformat/);
+  await assert.rejects(mitCodeVerschluesseln("falsch", "x"), /ungültig/);
+  // Der Hash taugt nicht als Schlüssel: aus ihm lässt sich der Blob nicht öffnen
+  await assert.rejects(mitCodeEntschluesseln("bhl_" + (await codeHash(a)).slice(0, 43), blob));
+});

@@ -4,12 +4,17 @@
 //   bankhub           App-Aufrufe (Token des App-Kennworts): Bankliste, Freigabe starten, Freigabe übernehmen, jetzt abrufen
 //   bankhub-callback  Rücksprung der Bank nach der Freigabe: Sitzung anlegen, Konten speichern, erster Abruf im Hintergrund
 //   bankhub-abruf     täglicher Abruf (pg_cron), Erinnerungen per ntfy
+//   bankhub-lieferung Abholung durch Empfänger wie signbot (Zugangscode) – Logik in lieferung.js
+//
+// Empfänger: Bei jedem Abruf bekommt jeder Empfänger, dem ein Konto zugeordnet ist, eine eigene Kopie der
+// Salden und Umsätze dieses Kontos, verschlüsselt mit seinem öffentlichen Schlüssel.
 import { importiereOeffentlich, stapel } from "./hybrid.js";
 
 export const ENABLE_API = "https://api.enablebanking.com";
 export const APP_ID = "dcec5244-ba89-463a-8747-d6e27fee88b6";
 export const PROJEKT_URL = "https://onxycnqqpagczkeucfmn.supabase.co";
 export const CALLBACK_URL = `${PROJEKT_URL}/functions/v1/bankhub-callback`;
+export const LIEFERUNG_URL = `${PROJEKT_URL}/functions/v1/bankhub-lieferung`;
 export const PAGES_URL = "https://signbotsgitti.github.io/bankhub/";
 export const NTFY_URL = "https://ntfy.sh";
 export const LAND = "DE";
@@ -38,7 +43,7 @@ const minusTage = (d, n) => new Date(d.getTime() - n * 86400000);
 export function normal(text) {
   return String(text ?? "").toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss");
 }
-const textVon = (w) => (Array.isArray(w) ? w.filter(Boolean).join(" ") : String(w ?? ""));
+export const textVon = (w) => (Array.isArray(w) ? w.filter(Boolean).join(" ") : String(w ?? ""));
 
 /** Gegenpartei einer Buchung: bei Belastung der Empfänger, bei Gutschrift der Zahler. */
 export function gegenpartei(t) {
@@ -181,7 +186,7 @@ export function kontenAus(sitzung, zusatz = []) {
 
 /** Holt Salden und Umsätze einer Freigabe und speichert sie verschlüsselt. Wirft nicht; gibt ein Ergebnis zurück. */
 export async function freigabeAbrufen(deps, freigabe, { erstabruf = false } = {}) {
-  const { db, enable, oeffentlich, abdruckKey, jetzt = new Date() } = deps;
+  const { db, enable, oeffentlich, abdruckKey, empfaenger, jetzt = new Date() } = deps;
   const ergebnis = { bank: freigabe.bank, psu_type: freigabe.psu_type, ergebnis: "ok", neu: 0, konten: 0, fehler: [] };
   let sitzung;
   try {
@@ -218,11 +223,16 @@ export async function freigabeAbrufen(deps, freigabe, { erstabruf = false } = {}
   for (const { uid, konto } of konten) {
     ergebnis.konten++;
     const verschl = await stapel(oeffentlich);
+    // Empfänger dieses Kontos: je einer eigener Stapel mit seinem Schlüssel
+    const abnehmer = [];
+    for (const e of empfaenger ?? []) {
+      if (e.konten.has(konto)) abnehmer.push({ id: e.id, verschl: await stapel(e.schluessel), salden: [], zeilen: [] });
+    }
     try {
       const salden = await enable.get(`/accounts/${encodeURIComponent(uid)}/balances`);
-      await db.call("bh_saldo_speichern", {
-        konto, daten: await verschl("bh-saldo", JSON.stringify({ ...salden, abgerufen_am: jetzt.toISOString() })),
-      });
+      const text = JSON.stringify({ ...salden, abgerufen_am: jetzt.toISOString() });
+      await db.call("bh_saldo_speichern", { konto, daten: await verschl("bh-saldo", text) });
+      for (const a of abnehmer) a.salden.push({ konto, daten: await a.verschl("bh-saldo", text) });
     } catch (e) {
       ergebnis.fehler.push(`Saldo …${konto.slice(-4)}: ${e.message}`);
     }
@@ -241,7 +251,11 @@ export async function freigabeAbrufen(deps, freigabe, { erstabruf = false } = {}
       const gebucht = umsaetze.filter((t) => !t.status || t.status === "BOOK");
       const zeilen = [];
       for (const z of await nummerieren(abdruckKey, gebucht)) {
-        zeilen.push({ abdruck: z.abdruck, nr: z.nr, datum: z.datum, daten: await verschl("bh-umsatz", JSON.stringify(z.t)) });
+        const text = JSON.stringify(z.t);
+        zeilen.push({ abdruck: z.abdruck, nr: z.nr, datum: z.datum, daten: await verschl("bh-umsatz", text) });
+        for (const a of abnehmer) {
+          a.zeilen.push({ konto, abdruck: z.abdruck, nr: z.nr, datum: z.datum, daten: await a.verschl("bh-umsatz", text) });
+        }
       }
       for (let i = 0; i < zeilen.length; i += ZEILEN_JE_SPEICHERUNG) {
         const r = await db.call("bh_umsaetze_speichern", { konto, zeilen: zeilen.slice(i, i + ZEILEN_JE_SPEICHERUNG) });
@@ -249,6 +263,18 @@ export async function freigabeAbrufen(deps, freigabe, { erstabruf = false } = {}
       }
     } catch (e) {
       ergebnis.fehler.push(`Umsätze …${konto.slice(-4)}: ${e.message}`);
+    }
+    for (const a of abnehmer) {
+      try {
+        let i = 0;
+        do {
+          await db.call("bh_lieferung_speichern", {
+            empfaenger: a.id, zeilen: a.zeilen.slice(i, i + ZEILEN_JE_SPEICHERUNG), salden: i === 0 ? a.salden : [] });
+          i += ZEILEN_JE_SPEICHERUNG;
+        } while (i < a.zeilen.length);
+      } catch (e) {
+        ergebnis.fehler.push(`Lieferung …${konto.slice(-4)}: ${e.message}`);
+      }
     }
   }
   if (ergebnis.fehler.length) ergebnis.ergebnis = ergebnis.fehler.length >= 2 * Math.max(konten.length, 1) ? "fehler" : "teilweise";
@@ -331,6 +357,8 @@ async function vorbereiten(deps) {
       enable: deps.enable ?? enableClient({ pem, fetchFn: deps.fetchFn ?? fetch, api: deps.enableApi ?? ENABLE_API }),
       oeffentlich: await importiereOeffentlich(konfig.oeffentlich),
       abdruckKey: await abdruckSchluessel(konfig.abdruck_geheim),
+      empfaenger: await Promise.all((konfig.empfaenger ?? []).map(async (e) => ({
+        id: e.id, konten: new Set(e.konten ?? []), schluessel: await importiereOeffentlich(e.oeffentlich) }))),
     },
   };
 }

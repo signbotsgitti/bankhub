@@ -1,5 +1,5 @@
 -- =====================================================================
--- Bank-Hub – verschlüsselte Ablage der Bankumsätze (Stand 1, 2026-12-10)
+-- Bank-Hub – verschlüsselte Ablage der Bankumsätze (Stand 2, 2026-12-10: Empfänger)
 -- Läuft im Supabase-Projekt der Hausputz-/Portfolio-App. Alle Namen beginnen mit bh_.
 -- Mehrfach ausführbar. Setzt das Portfolio-Schema voraus (pf_check: gleiches App-Kennwort).
 --
@@ -9,8 +9,14 @@
 -- Im Klartext stehen nur Verwaltungsdaten: Bankname, Kontoart, Gültigkeit der Freigabe,
 -- Buchungsdatum und ein verschlüsselter Fingerabdruck (HMAC) zum Erkennen doppelter Buchungen.
 --
+-- Empfänger (z. B. signbot) holen die Umsätze zugeordneter Konten über die Edge Function bankhub-lieferung ab.
+-- Für sie legt der Hub beim Abruf eine zweite Kopie an, verschlüsselt mit dem Schlüssel des Empfängers. Dessen
+-- privater Teil ist mit dem Zugangscode verschlüsselt; die Datenbank kennt vom Code nur den Hash.
+--
 -- Zwei Gruppen von Funktionen:
---   bh_status, bh_setup, bh_daten  – für die App (anon), prüfen das Geräte-Token wie die Portfolio-App
+--   bh_status, bh_setup, bh_daten,
+--   bh_empfaenger_anlegen, bh_empfaenger_loeschen, bh_lieferung_nachreichen
+--                                  – für die App (anon), prüfen das Geräte-Token wie die Portfolio-App
 --   alle übrigen bh_*              – nur für die Edge Functions (Rolle postgres), Ein- und Ausgabe jsonb
 -- Fehler: PT400 Eingabe, PT401 Kennwort passt nicht, PT409 bereits anders eingerichtet.
 -- =====================================================================
@@ -76,14 +82,54 @@ create table if not exists public.bh_protokoll (
   fehler   text
 );
 
+create table if not exists public.bh_empfaenger (
+  id              bigserial primary key,
+  name            text not null unique,
+  code_hash       text not null unique,                 -- SHA-256 des Zugangscodes (hex); den Code selbst kennt nur der Empfänger
+  oeffentlich     text not null,                        -- öffentlicher Schlüssel des Empfängers (RSA-OAEP, SPKI, Base64)
+  privat_enc      text not null,                        -- privater Schlüssel, verschlüsselt mit dem Zugangscode ("c1."-Blob)
+  konten          jsonb not null default '[]'::jsonb,   -- ["konto", …] zugeordnete Konten (identification_hash)
+  konten_enc      text,                                 -- für den Empfänger verschlüsselt: IBAN, Name, Produkt, Währung, Bank
+  angelegt_am     timestamptz not null default now(),
+  letzte_abholung timestamptz,
+  abholungen      integer not null default 0
+);
+
+-- Kopien der Umsätze für Empfänger. lfd ist die Marke, ab der ein Empfänger weiter abholt.
+create table if not exists public.bh_lieferungen (
+  lfd        bigserial primary key,
+  empfaenger bigint not null references public.bh_empfaenger (id) on delete cascade,
+  konto      text not null,
+  abdruck    text not null,
+  nr         integer not null default 1,
+  datum      date,
+  daten      text not null,
+  bereit_am  timestamptz not null default now(),
+  unique (empfaenger, konto, abdruck, nr)
+);
+create index if not exists bh_lieferungen_abholung on public.bh_lieferungen (empfaenger, lfd);
+
+create table if not exists public.bh_lieferung_salden (
+  empfaenger bigint not null references public.bh_empfaenger (id) on delete cascade,
+  konto      text not null,
+  daten      text not null,
+  bereit_am  timestamptz not null default now(),
+  primary key (empfaenger, konto)
+);
+
 alter table public.bh_konfig    enable row level security;
 alter table public.bh_anfragen  enable row level security;
 alter table public.bh_freigaben enable row level security;
 alter table public.bh_salden    enable row level security;
 alter table public.bh_umsaetze  enable row level security;
 alter table public.bh_protokoll enable row level security;
+alter table public.bh_empfaenger enable row level security;
+alter table public.bh_lieferungen enable row level security;
+alter table public.bh_lieferung_salden enable row level security;
 revoke all on table public.bh_konfig, public.bh_anfragen, public.bh_freigaben, public.bh_salden,
-  public.bh_umsaetze, public.bh_protokoll from anon, authenticated;
+  public.bh_umsaetze, public.bh_protokoll, public.bh_empfaenger, public.bh_lieferungen,
+  public.bh_lieferung_salden from anon, authenticated;
+revoke all on sequence public.bh_empfaenger_id_seq, public.bh_lieferungen_lfd_seq from anon, authenticated;
 
 -- ---------------------------------------------------------------- Funktionen für die App
 
@@ -105,6 +151,12 @@ begin
         'angelegt_am', f.angelegt_am, 'letzter_abruf', f.letzter_abruf, 'letzter_fehler', f.letzter_fehler)
         order by f.bank, f.psu_type, f.angelegt_am desc)
       from public.bh_freigaben f where f.status <> 'ERSETZT'), '[]'::jsonb),
+    'empfaenger', coalesce((select jsonb_agg(jsonb_build_object(
+        'id', e.id, 'name', e.name, 'konten', e.konten, 'angelegt_am', e.angelegt_am,
+        'letzte_abholung', e.letzte_abholung, 'abholungen', e.abholungen,
+        'bereit', (select count(*) from public.bh_lieferungen l where l.empfaenger = e.id))
+        order by e.name)
+      from public.bh_empfaenger e), '[]'::jsonb),
     'protokoll', coalesce((select jsonb_agg(x order by x.id desc) from (
         select id, zeit, bank, ergebnis, neu, fehler from public.bh_protokoll order by id desc limit 30) x), '[]'::jsonb)
   );
@@ -140,7 +192,7 @@ begin
   return jsonb_build_object(
     'salden', coalesce((select jsonb_agg(jsonb_build_object('konto', konto, 'daten', daten, 'abgerufen_am', abgerufen_am))
       from public.bh_salden), '[]'::jsonb),
-    'umsaetze', coalesce((select jsonb_agg(jsonb_build_object('konto', konto, 'datum', datum, 'nr', nr, 'daten', daten)
+    'umsaetze', coalesce((select jsonb_agg(jsonb_build_object('konto', konto, 'datum', datum, 'abdruck', abdruck, 'nr', nr, 'daten', daten)
         order by datum desc nulls last, konto, abdruck, nr)
       from (select * from public.bh_umsaetze
             where p_seit is null or datum >= p_seit or datum is null
@@ -148,12 +200,105 @@ begin
   );
 end $$;
 
+-- Empfänger anlegen. Schlüsselpaar und Zugangscode erzeugt die App; hierher kommen nur der öffentliche Schlüssel,
+-- der mit dem Code verschlüsselte private Schlüssel und der Hash des Codes.
+create or replace function public.bh_empfaenger_anlegen(p_token text, p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare neu_id bigint; bekannt jsonb;
+begin
+  perform public.pf_check(p_token);
+  if coalesce(p->>'name', '') !~ '^[A-Za-z0-9ÄÖÜäöüß ._-]{1,40}$' then
+    raise exception 'Name ungültig (1–40 Zeichen: Buchstaben, Ziffern, Leerzeichen, . _ -)' using errcode = 'PT400';
+  end if;
+  if coalesce(p->>'code_hash', '') !~ '^[0-9a-f]{64}$' then
+    raise exception 'Code-Hash ungültig' using errcode = 'PT400';
+  end if;
+  if coalesce(p->>'oeffentlich', '') !~ '^[A-Za-z0-9+/]+=*$' or length(p->>'oeffentlich') > 2000 then
+    raise exception 'Öffentlicher Schlüssel ungültig' using errcode = 'PT400';
+  end if;
+  if coalesce(p->>'privat_enc', '') !~ '^c1\.[A-Za-z0-9+/]+=*$' or length(p->>'privat_enc') > 10000 then
+    raise exception 'Privater Schlüssel nicht verschlüsselt' using errcode = 'PT400';
+  end if;
+  if coalesce(p->>'konten_enc', '') !~ '^h1\.' then
+    raise exception 'Kontodaten nicht verschlüsselt' using errcode = 'PT400';
+  end if;
+  if jsonb_typeof(p->'konten') is distinct from 'array' or jsonb_array_length(p->'konten') = 0 then
+    raise exception 'Mindestens ein Konto zuordnen' using errcode = 'PT400';
+  end if;
+  select coalesce(jsonb_agg(distinct k->'konto'), '[]'::jsonb) into bekannt
+  from public.bh_freigaben f, jsonb_array_elements(f.konten) k;
+  if exists (select 1 from jsonb_array_elements(p->'konten') x where jsonb_typeof(x) <> 'string' or not bekannt @> jsonb_build_array(x)) then
+    raise exception 'Unbekanntes Konto' using errcode = 'PT400';
+  end if;
+  if exists (select 1 from public.bh_empfaenger where name = p->>'name') then
+    raise exception 'Einen Empfänger mit diesem Namen gibt es schon' using errcode = 'PT409';
+  end if;
+  insert into public.bh_empfaenger (name, code_hash, oeffentlich, privat_enc, konten, konten_enc)
+  values (p->>'name', p->>'code_hash', p->>'oeffentlich', p->>'privat_enc',
+          (select jsonb_agg(distinct x) from jsonb_array_elements(p->'konten') x), p->>'konten_enc')
+  returning id into neu_id;
+  return jsonb_build_object('id', neu_id);
+end $$;
+
+-- Empfänger löschen: sein Zugangscode gilt danach nicht mehr, seine Kopien sind weg.
+create or replace function public.bh_empfaenger_loeschen(p_token text, p_id bigint) returns jsonb
+language plpgsql security definer set search_path = public as $$
+begin
+  perform public.pf_check(p_token);
+  delete from public.bh_empfaenger where id = p_id;
+  return jsonb_build_object('ok', found);
+end $$;
+
+-- Bisherige Umsätze und Salden für einen Empfänger bereitstellen (die App hat sie mit dessen Schlüssel neu verschlüsselt).
+create or replace function public.bh_lieferung_nachreichen(p_token text, p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare e public.bh_empfaenger;
+begin
+  perform public.pf_check(p_token);
+  select * into e from public.bh_empfaenger where id = (p->>'empfaenger')::bigint;
+  if not found then raise exception 'Empfänger unbekannt' using errcode = 'PT400'; end if;
+  return public.bh_lieferung_ablegen(e, p);
+end $$;
+
+-- Gemeinsamer Teil für App und Edge Function: prüft und legt Kopien ab, doppelte bleiben unverändert.
+create or replace function public.bh_lieferung_ablegen(e public.bh_empfaenger, p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare n integer;
+begin
+  if exists (select 1 from jsonb_array_elements(coalesce(p->'zeilen', '[]'::jsonb)) z
+             where coalesce(z->>'daten', '') !~ '^h1\.' or coalesce(z->>'abdruck', '') !~ '^[0-9a-f]{64}$'
+                or not e.konten @> jsonb_build_array(z->>'konto'))
+     or exists (select 1 from jsonb_array_elements(coalesce(p->'salden', '[]'::jsonb)) x
+             where coalesce(x->>'daten', '') !~ '^h1\.' or not e.konten @> jsonb_build_array(x->>'konto')) then
+    raise exception 'Lieferung unverschlüsselt, ohne Fingerabdruck oder für ein nicht zugeordnetes Konto' using errcode = 'PT400';
+  end if;
+  insert into public.bh_lieferungen (empfaenger, konto, abdruck, nr, datum, daten)
+  select e.id, z->>'konto', z->>'abdruck', coalesce((z->>'nr')::int, 1), nullif(z->>'datum', '')::date, z->>'daten'
+  from jsonb_array_elements(coalesce(p->'zeilen', '[]'::jsonb)) z
+  order by nullif(z->>'datum', '')::date nulls first, z->>'abdruck', coalesce((z->>'nr')::int, 1)
+  on conflict (empfaenger, konto, abdruck, nr) do nothing;
+  get diagnostics n = row_count;
+  if coalesce((p->>'salden_ersetzen')::boolean, false) then
+    insert into public.bh_lieferung_salden (empfaenger, konto, daten)
+    select e.id, x->>'konto', x->>'daten' from jsonb_array_elements(coalesce(p->'salden', '[]'::jsonb)) x
+    on conflict (empfaenger, konto) do update set daten = excluded.daten, bereit_am = now();
+  else
+    insert into public.bh_lieferung_salden (empfaenger, konto, daten)
+    select e.id, x->>'konto', x->>'daten' from jsonb_array_elements(coalesce(p->'salden', '[]'::jsonb)) x
+    on conflict (empfaenger, konto) do nothing;
+  end if;
+  return jsonb_build_object('neu', n);
+end $$;
+
 -- ---------------------------------------------------------------- Funktionen für die Edge Functions
 
 create or replace function public.bh_konfig_lesen(p jsonb default '{}'::jsonb) returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object('oeffentlich', oeffentlich, 'abdruck_geheim', abdruck_geheim,
-    'cron_geheim', cron_geheim, 'ntfy_thema', ntfy_thema) from public.bh_konfig where id = 1
+    'cron_geheim', cron_geheim, 'ntfy_thema', ntfy_thema,
+    'empfaenger', coalesce((select jsonb_agg(jsonb_build_object('id', e.id, 'oeffentlich', e.oeffentlich, 'konten', e.konten) order by e.id)
+      from public.bh_empfaenger e), '[]'::jsonb))
+  from public.bh_konfig where id = 1
 $$;
 
 create or replace function public.bh_anfrage_anlegen(p jsonb) returns jsonb
@@ -265,6 +410,41 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
+-- Kopien beim täglichen Abruf (Edge Function). Salden werden dabei aktualisiert.
+create or replace function public.bh_lieferung_speichern(p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare e public.bh_empfaenger;
+begin
+  select * into e from public.bh_empfaenger where id = (p->>'empfaenger')::bigint;
+  if not found then return jsonb_build_object('neu', 0, 'hinweis', 'Empfänger gelöscht'); end if;
+  return public.bh_lieferung_ablegen(e, p || jsonb_build_object('salden_ersetzen', true));
+end $$;
+
+-- Abholung durch einen Empfänger: Umsätze nach der Marke p.nach (höchstens p.max), dazu Salden und Kontodaten.
+-- Neue Kopien werden erst nach zwei Minuten herausgegeben, damit keine Marke an einer noch offenen Speicherung vorbeiläuft.
+create or replace function public.bh_abholung(p jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare e public.bh_empfaenger; m integer; nach bigint; zeilen jsonb;
+begin
+  select * into e from public.bh_empfaenger where code_hash = p->>'code_hash';
+  if not found then return null; end if;
+  m := least(greatest(coalesce((p->>'max')::int, 500), 1), 1000);
+  nach := greatest(coalesce((p->>'nach')::bigint, 0), 0);
+  select coalesce(jsonb_agg(jsonb_build_object('lfd', lfd, 'konto', konto, 'abdruck', abdruck, 'nr', nr, 'datum', datum, 'daten', daten) order by lfd), '[]'::jsonb)
+  into zeilen
+  from (select * from public.bh_lieferungen
+        where empfaenger = e.id and lfd > nach and bereit_am < now() - interval '2 minutes'
+        order by lfd limit m + 1) l;
+  update public.bh_empfaenger set letzte_abholung = now(), abholungen = abholungen + 1 where id = e.id;
+  return jsonb_build_object(
+    'name', e.name, 'privat_enc', e.privat_enc, 'konten', e.konten, 'konten_enc', e.konten_enc,
+    'umsaetze', (select coalesce(jsonb_agg(x order by (x->>'lfd')::bigint), '[]'::jsonb)
+                 from jsonb_array_elements(zeilen) with ordinality t(x, i) where i <= m),
+    'mehr', jsonb_array_length(zeilen) > m,
+    'salden', coalesce((select jsonb_agg(jsonb_build_object('konto', konto, 'daten', daten, 'bereit_am', bereit_am))
+      from public.bh_lieferung_salden where empfaenger = e.id), '[]'::jsonb));
+end $$;
+
 create or replace function public.bh_erinnert(p jsonb) returns jsonb
 language sql security definer set search_path = public as $$
   update public.bh_freigaben set erinnert_am = now() where session_id = p->>'session_id';
@@ -273,17 +453,21 @@ $$;
 
 revoke execute on function
   public.bh_status(text), public.bh_setup(text, text, text), public.bh_daten(text, date),
+  public.bh_empfaenger_anlegen(text, jsonb), public.bh_empfaenger_loeschen(text, bigint),
+  public.bh_lieferung_nachreichen(text, jsonb), public.bh_lieferung_ablegen(public.bh_empfaenger, jsonb),
+  public.bh_lieferung_speichern(jsonb), public.bh_abholung(jsonb),
   public.bh_konfig_lesen(jsonb), public.bh_anfrage_anlegen(jsonb), public.bh_anfrage_holen(jsonb),
   public.bh_freigabe_speichern(jsonb), public.bh_freigaben_aktiv(jsonb), public.bh_freigabe_status(jsonb),
   public.bh_saldo_speichern(jsonb), public.bh_umsaetze_speichern(jsonb), public.bh_lauf_protokollieren(jsonb),
   public.bh_erinnert(jsonb)
   from public, anon, authenticated;
-grant execute on function public.bh_status(text), public.bh_setup(text, text, text), public.bh_daten(text, date)
+grant execute on function public.bh_status(text), public.bh_setup(text, text, text), public.bh_daten(text, date),
+  public.bh_empfaenger_anlegen(text, jsonb), public.bh_empfaenger_loeschen(text, bigint), public.bh_lieferung_nachreichen(text, jsonb)
   to anon, authenticated;
 -- Die Edge Functions verbinden sich als postgres (SUPABASE_DB_URL).
 grant execute on function
   public.bh_konfig_lesen(jsonb), public.bh_anfrage_anlegen(jsonb), public.bh_anfrage_holen(jsonb),
   public.bh_freigabe_speichern(jsonb), public.bh_freigaben_aktiv(jsonb), public.bh_freigabe_status(jsonb),
   public.bh_saldo_speichern(jsonb), public.bh_umsaetze_speichern(jsonb), public.bh_lauf_protokollieren(jsonb),
-  public.bh_erinnert(jsonb)
+  public.bh_erinnert(jsonb), public.bh_lieferung_speichern(jsonb), public.bh_abholung(jsonb)
   to postgres;

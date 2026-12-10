@@ -122,3 +122,10 @@ summary { cursor: pointer; color: var(--messing-hell); font-weight: 500; }
 .protokoll li { padding: 6px 0; border-bottom: 1px solid var(--linie); }
 .fuss { margin-top: 34px; display: flex; justify-content: space-between; align-items: center; color: var(--tinte-2); font-size: 0.8125rem; }
 .laedt { opacity: 0.6; pointer-events: none; }
+
+.abstand { margin-top: 12px; }
+.zugang { border-color: var(--messing); }
+.auswahl { list-style: none; padding: 0; margin: 6px 0 10px; border: 1px solid var(--linie); border-radius: var(--radius); }
+.auswahl li + li { border-top: 1px solid var(--linie); }
+.auswahl label { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; cursor: pointer; }
+.auswahl input[type="checkbox"] { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--messing); flex: none; }

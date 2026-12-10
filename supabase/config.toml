@@ -2,7 +2,7 @@
 project_id = "bankhub"
 
 # Die Functions prüfen selbst: bankhub das Token des App-Kennworts, bankhub-abruf das Geheimnis aus bh_konfig,
-# bankhub-callback den einmaligen state der Anmeldung.
+# bankhub-callback den einmaligen state der Anmeldung, bankhub-lieferung den Zugangscode des Empfängers.
 [functions.bankhub]
 verify_jwt = false
 
@@ -10,4 +10,7 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.bankhub-abruf]
+verify_jwt = false
+
+[functions.bankhub-lieferung]
 verify_jwt = false
