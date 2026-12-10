@@ -239,3 +239,15 @@ test("Rücksprung mit Fehler, unbekanntem state; nicht eingerichteter Hub", asyn
   assert.equal(r412.status, 412);
   assert.equal((await t.cron()).status, 200);
 });
+
+test("Schlüssel aus dem Dashboard: Zeilenumbrüche dürfen fehlen", async () => {
+  const { enableClient } = await import("../supabase/functions/_shared/kern.js");
+  const { pem } = await enableSchluessel();
+  for (const variante of [pem, pem.replace(/\n/g, " "), pem.replace(/\n/g, ""), pem.replace(/\n/g, "\r\n")]) {
+    let kopf;
+    const c = enableClient({ pem: variante, api: "https://enable.test", fetchFn: async (_u, i) => { kopf = i.headers.Authorization; return new Response("{}"); } });
+    await c.get("/application");
+    assert.match(kopf, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+  }
+  assert.throws(() => enableClient({ pem: "" }), /ENABLE_PRIVATE_KEY/);
+});

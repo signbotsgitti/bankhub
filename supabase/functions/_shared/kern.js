@@ -105,7 +105,7 @@ function pemZuDer(pem) {
 }
 
 export function enableClient({ pem, appId = APP_ID, api = ENABLE_API, fetchFn = fetch }) {
-  if (!pem || !/PRIVATE KEY/.test(pem)) throw new Error("Schlüssel für Enable Banking fehlt (ENABLE_PRIVATE_KEY_B64)");
+  if (!pem || !/PRIVATE KEY/.test(pem)) throw new Error("Schlüssel für Enable Banking fehlt (Secret ENABLE_PRIVATE_KEY)");
   let schluessel = null;
   async function token() {
     schluessel ??= await crypto.subtle.importKey("pkcs8", pemZuDer(pem),

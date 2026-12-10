@@ -43,6 +43,10 @@ Edge Functions, App auf GitHub Pages. Dafür braucht das Repository zwei Secrets
 - `SUPABASE_ACCESS_TOKEN` – persönlicher Zugangsschlüssel aus supabase.com/dashboard/account/tokens
 - `ENABLE_PRIVATE_KEY` – Inhalt der `.pem`-Datei der Enable-Banking-Anwendung (mit BEGIN/END-Zeilen)
 
+Ohne diese Secrets überspringt der Workflow Supabase; dann werden Datenbank und Edge Functions direkt eingespielt
+(z. B. über den Supabase-Connector) und der Schlüssel im Dashboard unter *Edge Functions → Secrets* als
+`ENABLE_PRIVATE_KEY` eingetragen (Inhalt der `.pem`-Datei; Zeilenumbrüche dürfen verloren gehen).
+
 In Enable Banking muss bei der Anwendung die Rücksprung-Adresse
 `https://onxycnqqpagczkeucfmn.supabase.co/functions/v1/bankhub-callback` eingetragen sein.
 
