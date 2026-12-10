@@ -51,19 +51,40 @@ test("Einrichten: einmalig, gleicher Schlüssel darf wiederholt werden, anderer 
 
 test("Freigaben: speichern, ersetzen, aktiv, Status", async () => {
   const { db, token, s } = await eingerichtet();
-  await s.call("bh_freigabe_speichern", { session_id: "s1", bank: "Consorsbank", psu_type: "personal", gueltig_bis: "2099-01-01T00:00:00Z", konten: [{ uid: "u1", konto: "k1" }], konten_enc: blob });
-  await s.call("bh_freigabe_speichern", { session_id: "s2", bank: "Commerzbank", psu_type: "personal", gueltig_bis: "2000-01-01T00:00:00Z", konten: [] });
-  let aktiv = await s.call("bh_freigaben_aktiv");
-  assert.deepEqual(aktiv.map((f) => f.session_id), ["s1"], "abgelaufene Freigabe ist nicht aktiv");
-  await s.call("bh_freigabe_speichern", { session_id: "s3", bank: "Consorsbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: [] });
-  aktiv = await s.call("bh_freigaben_aktiv");
-  assert.deepEqual(aktiv.map((f) => f.session_id), ["s3"], "neue Freigabe ersetzt die alte");
-  await s.call("bh_freigabe_speichern", { session_id: "s4", bank: "Consorsbank", psu_type: "business", gueltig_bis: "2099-06-01T00:00:00Z", konten: [] });
-  assert.equal((await s.call("bh_freigaben_aktiv")).length, 2, "geschäftlich und privat getrennt");
-  await s.call("bh_freigabe_status", { session_id: "s4", status: "EXPIRED", fehler: "abgelaufen" });
-  assert.equal((await s.call("bh_freigaben_aktiv")).length, 1);
+  const k = (...namen) => namen.map((n, i) => ({ uid: `u-${n}-${i}`, konto: n }));
+  const ids = async () => (await s.call("bh_freigaben_aktiv")).map((f) => f.session_id).sort();
+  await s.call("bh_freigabe_speichern", { session_id: "s1", bank: "Consorsbank", psu_type: "personal", gueltig_bis: "2099-01-01T00:00:00Z", konten: k("k1", "k2"), konten_enc: blob });
+  await s.call("bh_freigabe_speichern", { session_id: "s2", bank: "Commerzbank", psu_type: "personal", gueltig_bis: "2000-01-01T00:00:00Z", konten: k("c1") });
+  assert.deepEqual(await ids(), ["s1"], "abgelaufene Freigabe ist nicht aktiv");
+
+  // Erneuerung: gemeinsames Konto -> alte ersetzt (auch wenn ein Konto dazukommt)
+  await s.call("bh_freigabe_speichern", { session_id: "s3", bank: "Consorsbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: k("k2", "k3") });
+  assert.deepEqual(await ids(), ["s3"], "Erneuerung ersetzt die alte");
+
+  // Zweiter Zugang derselben Bank und Kontoart mit anderen Konten -> beide bleiben
+  await s.call("bh_freigabe_speichern", { session_id: "s4", bank: "Consorsbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: k("k9") });
+  assert.deepEqual(await ids(), ["s3", "s4"], "andere Konten verdrängen nichts");
+
+  // Gleiche Konten, andere Kontoart -> ersetzt (sonst doppelter Abruf)
+  await s.call("bh_freigabe_speichern", { session_id: "s5", bank: "Consorsbank", psu_type: "business", gueltig_bis: "2099-06-01T00:00:00Z", konten: k("k9") });
+  assert.deepEqual(await ids(), ["s3", "s5"], "gleiche Konten als geschäftlich ersetzen privat");
+
+  // Gleicher Kontoschlüssel bei anderer Bank -> keine Wirkung über Banken hinweg
+  await s.call("bh_freigabe_speichern", { session_id: "s6", bank: "Postbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: k("k3") });
+  assert.deepEqual(await ids(), ["s3", "s5", "s6"]);
+
+  // Leere Kontenliste ersetzt nichts
+  await s.call("bh_freigabe_speichern", { session_id: "s7", bank: "Postbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: [] });
+  assert.deepEqual(await ids(), ["s3", "s5", "s6", "s7"]);
+
+  // Abgelaufene Freigabe wird durch Erneuerung ersetzt und verschwindet aus der Anzeige
+  await s.call("bh_freigabe_speichern", { session_id: "s8", bank: "Commerzbank", psu_type: "personal", gueltig_bis: "2099-06-01T00:00:00Z", konten: k("c1") });
+  await s.call("bh_freigabe_status", { session_id: "s7", status: "EXPIRED", fehler: "abgelaufen" });
+  assert.deepEqual(await ids(), ["s3", "s5", "s6", "s8"]);
   const st = await rpcAnon(db, "bh_status", { p_token: token });
-  assert.equal(st.freigaben.length, 3, "ersetzte Freigaben werden nicht gezeigt");
+  assert.deepEqual(st.freigaben.map((f) => f.bank + "/" + f.status).sort(),
+    ["Commerzbank/AUTHORIZED", "Consorsbank/AUTHORIZED", "Consorsbank/AUTHORIZED", "Postbank/AUTHORIZED", "Postbank/EXPIRED"],
+    "ersetzte Freigaben werden nicht gezeigt");
   assert.ok(st.freigaben.every((f) => !("session_id" in f)), "keine session_id an die App");
   await assert.rejects(s.call("bh_freigabe_speichern", { bank: "X" }), /unvollständig/);
 });

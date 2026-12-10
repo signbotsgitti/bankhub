@@ -178,7 +178,9 @@ begin
   return jsonb_build_object('bank', a.bank, 'land', a.land, 'psu_type', a.psu_type);
 end $$;
 
--- Speichert eine Freigabe. Frühere Freigaben derselben Bank und Kontoart gelten danach als ersetzt.
+-- Speichert eine Freigabe. Eine frühere Freigabe derselben Bank gilt danach als ersetzt, wenn sie mindestens
+-- ein Konto mit der neuen gemeinsam hat (Erneuerung). Freigaben mit anderen Konten bleiben daneben bestehen,
+-- z. B. ein zweiter Zugang derselben Bank für ein anderes Geschäftskonto.
 create or replace function public.bh_freigabe_speichern(p jsonb) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare neu_id bigint;
@@ -193,9 +195,11 @@ begin
   on conflict (session_id) do update set status = excluded.status, gueltig_bis = excluded.gueltig_bis,
     konten = excluded.konten, konten_enc = coalesce(excluded.konten_enc, f.konten_enc), letzter_fehler = null
   returning id into neu_id;
-  update public.bh_freigaben set status = 'ERSETZT'
-  where bank = p->>'bank' and psu_type = coalesce(p->>'psu_type', 'personal') and id <> neu_id
-    and status <> 'ERSETZT';
+  update public.bh_freigaben o set status = 'ERSETZT'
+  where o.bank = p->>'bank' and o.id <> neu_id and o.status <> 'ERSETZT'
+    and exists (select 1
+                from jsonb_array_elements(o.konten) alt, jsonb_array_elements(coalesce(p->'konten', '[]'::jsonb)) neu
+                where alt->>'konto' = neu->>'konto');
   return jsonb_build_object('id', neu_id);
 end $$;
 
