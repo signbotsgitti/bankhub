@@ -73,17 +73,23 @@ jobs:
         if: steps.pruef.outputs.ok == 'true'
         run: supabase functions deploy bankhub bankhub-callback bankhub-abruf --project-ref "$PROJECT_REF" --no-verify-jwt
 
-  pages:
+  # App bauen und hochladen: eigener Job, damit das Paket beim Veröffentlichen sicher schon auffindbar ist
+  pages-bauen:
     needs: test
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
         with: { enablement: true }
       - uses: actions/upload-pages-artifact@v3
         with: { path: public }
+
+  pages:
+    needs: pages-bauen
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
