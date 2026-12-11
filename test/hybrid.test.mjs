@@ -3,6 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { schluesselpaar, importiereOeffentlich, importierePrivat, stapel, entschluessler } from "../public/lib/hybrid.js";
 
+test("beide Kopien von format.js sind gleich", () => {
+  const a = readFileSync(new URL("../public/lib/format.js", import.meta.url), "utf8");
+  const b = readFileSync(new URL("../supabase/functions/_shared/format.js", import.meta.url), "utf8");
+  assert.equal(a, b);
+});
+
 test("beide Kopien von hybrid.js sind gleich", () => {
   const a = readFileSync(new URL("../public/lib/hybrid.js", import.meta.url), "utf8");
   const b = readFileSync(new URL("../supabase/functions/_shared/hybrid.js", import.meta.url), "utf8");

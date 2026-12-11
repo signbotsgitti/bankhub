@@ -4,7 +4,8 @@ Holt jeden Morgen die Kontostände und Umsätze der eigenen Konten über **Enabl
 **verschlüsselt** in Supabase ab. Die Apps (Tragweite, signbot und weitere) lesen nur noch hier, statt sich einzeln
 an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hibiscus.
 
-- **Tragweite** (gleiche Datenbank, gleiches Kennwort) liest direkt über `bh_daten`.
+- **Tragweite** (gleiche Datenbank, gleiches Kennwort) lädt und entschlüsselt die Daten im Browser über das Modul
+  `public/lib/anbindung-v1.js` – siehe [Anbindung Tragweite](docs/2026-12-11-Schnittstelle-Tragweite.md).
 - **Empfänger** wie signbot (eigene Datenbank, ohne Kennwort) holen die Umsätze der ihnen zugeordneten Konten über die
   Abholstelle `bankhub-lieferung` mit eigenem Zugangscode ab – siehe
   [Schnittstellenbeschreibung](docs/2026-12-10-Schnittstelle-bankhub-lieferung.md).
@@ -42,6 +43,8 @@ an jede Bank anzubinden. Depots kommen über PSD2 nicht mit; die bleiben bei Hib
 | Logik | `supabase/functions/_shared/kern.js`, `lieferung.js` | alles Fachliche, in Node getestet |
 | App | `public/` | GitHub Pages: entsperren, einrichten, Banken freigeben, Konten und Umsätze ansehen, Empfänger anlegen |
 | Empfänger in der App | `public/lib/empfaenger.js` | Code und Schlüsselpaar erzeugen, bisherigen Verlauf umschlüsseln |
+| Anbindung für Tragweite | `public/lib/anbindung-v1.js` | Laden und Entschlüsseln im Browser, Form des Tragweite-Datenstands |
+| Form der Umsätze | `public/lib/format.js` = `supabase/functions/_shared/format.js` | gemeinsame Felder für Abholstelle und Anbindung |
 
 Abruf: Erstabruf nach einer Freigabe so weit zurück, wie die Bank erlaubt (ab 1. Januar, sonst 89 Tage). Danach täglich ab
 dem letzten Abruf minus 7 Tage. Nur gebuchte Umsätze. Dubletten erkennt der Hub über den Fingerabdruck aus Datum, Betrag,

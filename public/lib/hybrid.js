@@ -75,13 +75,18 @@ export function entschluessler(privat) {
     if (raw.length < 2 + l + 12 + 16) throw new Error("Daten unvollständig");
     const gewickelt = raw.subarray(2, 2 + l);
     const id = toB64(gewickelt);
-    let aes = cache.get(id);
-    if (!aes) {
-      const roh = new Uint8Array(await crypto.subtle.decrypt(RSA, privat, gewickelt));
-      aes = await crypto.subtle.importKey("raw", roh, "AES-GCM", false, ["decrypt"]);
-      roh.fill(0);
-      cache.set(id, aes);
+    let schluessel = cache.get(id);
+    if (!schluessel) { // als Versprechen ablegen: gleichzeitige Aufrufe desselben Stapels entpacken nur einmal
+      schluessel = (async () => {
+        const roh = new Uint8Array(await crypto.subtle.decrypt(RSA, privat, gewickelt));
+        const k = await crypto.subtle.importKey("raw", roh, "AES-GCM", false, ["decrypt"]);
+        roh.fill(0);
+        return k;
+      })();
+      cache.set(id, schluessel);
+      schluessel.catch(() => cache.delete(id));
     }
+    const aes = await schluessel;
     const iv = raw.subarray(2 + l, 2 + l + 12);
     const pt = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv, additionalData: enc.encode(kontext) }, aes, raw.subarray(2 + l + 12));

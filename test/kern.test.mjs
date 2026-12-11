@@ -5,6 +5,7 @@ import { encrypt, decrypt } from "../public/lib/kennwort.js";
 import { schluesselpaar, importierePrivat, entschluessler, neuerCode } from "../public/lib/hybrid.js";
 import { empfaengerVorbereiten, nachreichPakete } from "../public/lib/empfaenger.js";
 import { lieferungHandler, betragMitVorzeichen } from "../supabase/functions/_shared/lieferung.js";
+import { bankhubLaden, fuerTragweite, alsOrtszeit } from "../public/lib/anbindung-v1.js";
 import {
   APP_ID, CALLBACK_URL, PAGES_URL, fingerabdruck, normal, nummerieren, abdruckSchluessel, gueltigBis, kontenAus,
   bankhubHandler, callbackHandler, abrufHandler,
@@ -392,4 +393,94 @@ test("Betrag mit Vorzeichen", () => {
   assert.equal(betragMitVorzeichen({ transaction_amount: { amount: "-3.20" }, credit_debit_indicator: "DBIT" }), "-3.20");
   assert.equal(betragMitVorzeichen({ transaction_amount: { amount: "12" }, credit_debit_indicator: "CRDT" }), "12");
   assert.equal(betragMitVorzeichen({ transaction_amount: {} }), null);
+});
+
+// ---------------------------------------------------------------- Anbindung für Tragweite (gleiches Kennwort)
+
+test("Anbindung: noch nicht eingerichtet", async () => {
+  const db = await freshDb();
+  const { aes, token } = await testSchluessel();
+  await rpcAnon(db, "pf_setup", { p_token: token });
+  const d = await bankhubLaden({ token, aes, rpc: (fn, p) => rpcAnon(db, fn, p) });
+  assert.equal(d.eingerichtet, false);
+  assert.deepEqual([d.konten, d.umsaetze, d.freigaben], [[], [], []]);
+});
+
+test("Anbindung: laden und entschlüsseln, eigene Gegenkonten, Form des Tragweite-Datenstands", async () => {
+  const t = await aufbau();
+  t.consorsGiro.push(tx("2026-12-02", "1000.00", "Umbuchung aufs Tagesgeld", { name: "Kai", iban: "de11 5001 0517 0000 0098 76" }));
+  t.consorsGiro.push(tx("2026-12-02", "500.00", "Haushaltsgeld", { name: "Kai", iban: "DE89370400440532013000" }));
+  t.consorsGiro.push(tx("2026-12-03", "20.00", "Zinsen", { ind: "CRDT", name: "Consorsbank" }));
+  await t.freigeben("Consorsbank");
+  await t.freigeben("Commerzbank", "business");
+  const rpc = (fn, p) => rpcAnon(t.db, fn, p);
+
+  await assert.rejects(bankhubLaden({ token: "f".repeat(64), aes: t.aes, rpc }), (e) => e.code === "PT401", "falsches Kennwort");
+  await assert.rejects(bankhubLaden({ token: t.token, rpc }), /fehlen/);
+  await assert.rejects(bankhubLaden({ token: t.token, aes: t.aes, seit: "1.1.2026", rpc }), /JJJJ-MM-TT/);
+
+  const schritte = [];
+  const d = await bankhubLaden({ token: t.token, aes: t.aes, rpc, fortschritt: (n, g) => schritte.push([n, g]) });
+  assert.equal(d.schnittstelle, "bankhub-anbindung/1");
+  assert.equal(d.eingerichtet, true);
+  assert.equal(d.uebersprungen, 0);
+  assert.deepEqual(d.freigaben.map((f) => [f.bank, f.kontoart, f.status, f.konten]).sort(),
+    [["Commerzbank", "geschäftlich", "AUTHORIZED", 1], ["Consorsbank", "privat", "AUTHORIZED", 2]]);
+  const k = Object.fromEntries(d.konten.map((x) => [x.konto_id, x]));
+  assert.deepEqual(Object.keys(k).sort(), ["hash-cb", "hash-giro", "hash-tg"]);
+  assert.deepEqual([k["hash-giro"].iban, k["hash-giro"].bank, k["hash-giro"].produkt, k["hash-giro"].kontoart, k["hash-giro"].saldo.betrag, k["hash-giro"].saldo.art],
+    ["DE11500105170000001234", "Consorsbank", "Girokonto", "privat", "100.00", "CLBD"]);
+  assert.equal(k["hash-cb"].saldo, null, "Saldo der Commerzbank fehlte im Abruf");
+  assert.equal(k["hash-cb"].kontoart, "geschäftlich");
+
+  assert.equal(d.umsaetze.length, 7, "5 Consors + 2 Commerzbank, ohne vorgemerkte");
+  assert.deepEqual(schritte.at(-1), [7, 7]);
+  assert.ok(d.umsaetze.every((u, i, a) => i === 0 || a[i - 1].buchungstag <= u.buchungstag), "nach Buchungstag sortiert");
+  assert.equal(new Set(d.umsaetze.map((u) => u.id)).size, 7);
+  assert.ok(d.umsaetze.every((u) => !("lfd" in u) && /^[0-9a-f]{64}-\d+$/.test(u.id)));
+  const nach = (zweck) => d.umsaetze.find((u) => u.verwendungszweck === zweck);
+  assert.deepEqual([nach("Umbuchung aufs Tagesgeld").gegenpartei.iban, nach("Umbuchung aufs Tagesgeld").eigenes_gegenkonto], ["DE11500105170000009876", true]);
+  assert.equal(nach("Haushaltsgeld").eigenes_gegenkonto, true, "Commerzbank ist auch ein eigenes Konto");
+  assert.equal(nach("Überweisung Miete").eigenes_gegenkonto, false);
+  assert.deepEqual([nach("Zinsen").betrag, nach("Zinsen").richtung], ["20.00", "eingang"]);
+  assert.deepEqual([nach("Überweisung Miete").betrag, nach("Überweisung Miete").iban], ["-50.00", "DE11500105170000001234"]);
+
+  const ab = await bankhubLaden({ token: t.token, aes: t.aes, rpc, seit: "2026-12-02" });
+  assert.ok(ab.umsaetze.length === 5 && ab.umsaetze.every((u) => u.buchungstag >= "2026-12-02"));
+
+  // Form des Datenstands von Tragweite: Giro und Tagesgeld gehören zum Vermögen
+  const f = fuerTragweite(d, { konten: ["hash-giro", "hash-tg"] });
+  assert.deepEqual(f.konten.map((x) => [x.name, x.bank, x.nr, x.saldo]), [["Girokonto", "Consorsbank", "…1234", 100], ["Tagesgeld", "Consorsbank", "…9876", 100]]);
+  assert.match(f.konten[0].saldoDatum, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.deepEqual(f.tage, [{ d: "2026-12-01", raus: 50, rein: 0 }, { d: "2026-12-02", raus: 500, rein: 0 }, { d: "2026-12-03", raus: 0, rein: 20 }]);
+  assert.deepEqual(f.zaehlung, { buchungen: 3, dubletten: 0, umbuchungen: 1, wertpapiere: 1 });
+  assert.match(f.bankdaten, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+
+  // Nur das Girokonto: Die Umbuchung aufs Tagesgeld verlässt jetzt den Bestand
+  const g = fuerTragweite(d, { konten: ["hash-giro"] });
+  assert.deepEqual(g.tage.find((x) => x.d === "2026-12-02"), { d: "2026-12-02", raus: 1500, rein: 0 });
+  assert.equal(g.zaehlung.umbuchungen, 0);
+  assert.deepEqual(fuerTragweite(d, { konten: ["hash-giro", "hash-tg"], seit: "2026-12-02" }).tage.map((x) => x.d), ["2026-12-02", "2026-12-03"]);
+  assert.deepEqual(fuerTragweite(d, { konten: [] }), { konten: [], tage: [], zaehlung: { buchungen: 0, dubletten: 0, umbuchungen: 0, wertpapiere: 0 }, bankdaten: null });
+  assert.throws(() => fuerTragweite(d, {}), /konten/);
+  assert.equal(alsOrtszeit("2026-12-11T04:23:00Z"), "2026-12-11 05:23:00");
+  assert.equal(alsOrtszeit("2026-07-01T04:23:00Z"), "2026-07-01 06:23:00");
+  assert.equal(alsOrtszeit(null), null);
+});
+
+test("Entschlüsseln: gleichzeitige Aufrufe eines Stapels entpacken den Schlüssel nur einmal", async () => {
+  const { schluesselpaar: paar, importiereOeffentlich, stapel } = await import("../public/lib/hybrid.js");
+  const p = await paar();
+  const v = await stapel(await importiereOeffentlich(p.oeffentlich));
+  const blobs = await Promise.all(Array.from({ length: 20 }, (_, i) => v("bh-umsatz", `Zeile ${i}`)));
+  const priv = await importierePrivat(p.privat);
+  let rsa = 0;
+  const echt = crypto.subtle.decrypt.bind(crypto.subtle);
+  crypto.subtle.decrypt = (alg, key, data) => { if (alg.name === "RSA-OAEP") rsa++; return echt(alg, key, data); };
+  try {
+    const lies = entschluessler(priv);
+    const texte = await Promise.all(blobs.map((b) => lies("bh-umsatz", b)));
+    assert.deepEqual(texte, Array.from({ length: 20 }, (_, i) => `Zeile ${i}`));
+    assert.equal(rsa, 1);
+  } finally { crypto.subtle.decrypt = echt; }
 });

@@ -9,6 +9,9 @@
 // Empfänger: Bei jedem Abruf bekommt jeder Empfänger, dem ein Konto zugeordnet ist, eine eigene Kopie der
 // Salden und Umsätze dieses Kontos, verschlüsselt mit seinem öffentlichen Schlüssel.
 import { importiereOeffentlich, stapel } from "./hybrid.js";
+import { textVon, gegenpartei } from "./format.js";
+
+export { textVon, gegenpartei };
 
 export const ENABLE_API = "https://api.enablebanking.com";
 export const APP_ID = "dcec5244-ba89-463a-8747-d6e27fee88b6";
@@ -43,16 +46,6 @@ const minusTage = (d, n) => new Date(d.getTime() - n * 86400000);
 export function normal(text) {
   return String(text ?? "").toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue").replace(/ß/g, "ss");
 }
-export const textVon = (w) => (Array.isArray(w) ? w.filter(Boolean).join(" ") : String(w ?? ""));
-
-/** Gegenpartei einer Buchung: bei Belastung der Empfänger, bei Gutschrift der Zahler. */
-export function gegenpartei(t) {
-  if (t.credit_debit_indicator === "DBIT") return [t.creditor ?? {}, t.creditor_account ?? {}];
-  if (t.credit_debit_indicator === "CRDT") return [t.debtor ?? {}, t.debtor_account ?? {}];
-  if (t.creditor || t.creditor_account) return [t.creditor ?? {}, t.creditor_account ?? {}];
-  return [t.debtor ?? {}, t.debtor_account ?? {}];
-}
-
 /** Fingerabdruck einer Buchung – die Banken liefern keine eigene Kennung (Test vom 09./10.12.2026). */
 export function fingerabdruck(t) {
   const [name, konto] = gegenpartei(t);
